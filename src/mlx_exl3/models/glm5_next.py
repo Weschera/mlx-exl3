@@ -24,6 +24,7 @@ from mlx_lm.models.switch_layers import SwitchLinear
 
 from ..glm5_kernels import (
     kda_fused_metal,
+    kda_mega_fused_metal,
     mhc_apply_and_next_rmsnorm_metal,
     mhc_apply_metal,
     mhc_fused_compute_metal,
@@ -567,9 +568,80 @@ class Glm5NextLinearAttention(nn.Module):
         self,
         hidden_states: mx.array,
         cache: Glm5LayerCache | None = None,
+        xh_qkv: mx.array | None = None,
     ) -> mx.array:
         b, s, _ = hidden_states.shape
-        mixed_qkv = self.qkv_proj(hidden_states)
+        if (
+            xh_qkv is not None
+            and isinstance(self.qkv_proj, EXL3Linear)
+            and (b * s) <= self.qkv_proj.gemv_threshold
+        ):
+            qkv_bias = self.qkv_proj["bias"] if "bias" in self.qkv_proj else None
+            mixed_qkv = exl3_gemv_post_had(
+                xh_qkv,
+                self.qkv_proj["trellis"],
+                self.qkv_proj["svh"],
+                codebook=self.qkv_proj.codebook,
+                bias=qkv_bias,
+                out_dtype=hidden_states.dtype,
+                block_major=self.qkv_proj.block_major,
+            )
+        else:
+            mixed_qkv = self.qkv_proj(hidden_states)
+
+        # Mega-fused Metal KDA path (fuses conv1d+silu, forget_gate, beta, L2-norm,
+        # register-resident KDA state update, o_norm, AND optional o_proj pre-Hadamard!)
+        if self.head_dim % 32 == 0 and self.conv_kernel_size >= 2:
+            w = self.conv1d.weight
+            if w.ndim == 3:
+                w = w.reshape(self.conv_dim, self.conv_kernel_size) if w.shape[-1] == 1 else w.squeeze(1)
+            fg_raw = self.f_b_proj(self.f_a_proj(hidden_states))
+            beta_raw = self.b_proj(hidden_states)
+            gate = self.g_b_proj(self.g_a_proj(hidden_states))
+            conv_state = cache[0] if cache is not None else None
+            state = cache[1] if cache is not None else None
+
+            fuse_o_prehad = (
+                isinstance(self.o_proj, EXL3Linear)
+                and self.head_dim == 128
+                and (b * s) <= self.o_proj.gemv_threshold
+            )
+            suh_o = self.o_proj["suh"] if fuse_o_prehad else None
+            out, new_conv_state, new_state = kda_mega_fused_metal(
+                mixed_qkv,
+                conv_state,
+                w,
+                fg_raw,
+                self.dt_bias,
+                self.A_log,
+                beta_raw,
+                gate,
+                self.o_norm.weight,
+                state,
+                num_heads=self.num_heads,
+                head_dim=self.head_dim,
+                conv_kernel_size=self.conv_kernel_size,
+                gate_lower_bound=self.gate_lower_bound,
+                rms_norm_eps=self.o_norm.eps,
+                suh_o=suh_o,
+            )
+            if cache is not None:
+                cache[0] = new_conv_state
+                cache[1] = new_state
+                cache.offset += s
+            if fuse_o_prehad:
+                o_bias = self.o_proj["bias"] if "bias" in self.o_proj else None
+                return exl3_gemv_post_had(
+                    out,
+                    self.o_proj["trellis"],
+                    self.o_proj["svh"],
+                    codebook=self.o_proj.codebook,
+                    bias=o_bias,
+                    out_dtype=hidden_states.dtype,
+                    block_major=self.o_proj.block_major,
+                )
+            return self.o_proj(out)
+
         mixed_qkv = self._causal_conv1d_silu(mixed_qkv, cache)
 
         q, k, v = mx.split(mixed_qkv, 3, axis=-1)
@@ -581,10 +653,7 @@ class Glm5NextLinearAttention(nn.Module):
         beta = mx.sigmoid(self.b_proj(hidden_states).astype(mx.float32))
 
         state = cache[1] if cache is not None else None
-        if self.head_dim % 32 == 0:
-            core_out, new_state = kda_fused_metal(q, k, v, g, beta, state)
-        else:
-            core_out, new_state = self._kda_recurrent(q, k, v, g, beta, state)
+        core_out, new_state = self._kda_recurrent(q, k, v, g, beta, state)
         if cache is not None:
             cache[1] = new_state
             cache.offset += s
@@ -744,10 +813,40 @@ class Glm5NextAttention(nn.Module):
         b, s, _ = hidden_states.shape
         past_len = cache.offset if cache is not None else 0
 
-        q_resid = self.q_a_layernorm(self.q_a_proj(hidden_states))
-        q = self.q_b_proj(q_resid).reshape(b, s, self.num_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
+        if (
+            isinstance(self.q_a_proj, EXL3Linear)
+            and isinstance(self.kv_a_proj_with_mqa, EXL3Linear)
+            and (b * s) <= self.q_a_proj.gemv_threshold
+        ):
+            xh_q, xh_kv = hadamard_128_dual(
+                hidden_states, self.q_a_proj["suh"], self.kv_a_proj_with_mqa["suh"]
+            )
+            qa_bias = self.q_a_proj["bias"] if "bias" in self.q_a_proj else None
+            kva_bias = self.kv_a_proj_with_mqa["bias"] if "bias" in self.kv_a_proj_with_mqa else None
+            q_a_out = exl3_gemv_post_had(
+                xh_q,
+                self.q_a_proj["trellis"],
+                self.q_a_proj["svh"],
+                codebook=self.q_a_proj.codebook,
+                bias=qa_bias,
+                out_dtype=hidden_states.dtype,
+                block_major=self.q_a_proj.block_major,
+            ).reshape(b, s, self.q_lora_rank)
+            kv_latent = exl3_gemv_post_had(
+                xh_kv,
+                self.kv_a_proj_with_mqa["trellis"],
+                self.kv_a_proj_with_mqa["svh"],
+                codebook=self.kv_a_proj_with_mqa.codebook,
+                bias=kva_bias,
+                out_dtype=hidden_states.dtype,
+                block_major=self.kv_a_proj_with_mqa.block_major,
+            ).reshape(b, s, self.kv_lora_rank + self.qk_rope_head_dim)
+            q_resid = self.q_a_layernorm(q_a_out)
+        else:
+            q_resid = self.q_a_layernorm(self.q_a_proj(hidden_states))
+            kv_latent = self.kv_a_proj_with_mqa(hidden_states)
 
-        kv_latent = self.kv_a_proj_with_mqa(hidden_states)
+        q = self.q_b_proj(q_resid).reshape(b, s, self.num_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
         k_pass_new = self.kv_a_layernorm(kv_latent[..., : self.kv_lora_rank])
 
         if cache is not None:
@@ -767,10 +866,10 @@ class Glm5NextAttention(nn.Module):
 
         total_len = k_pass.shape[1]
 
-        # Absorbed NoPE MLA decode fast path (s == 1):
+        # Absorbed NoPE MLA decode / MTP verify fast path (s <= 8):
         # Absorbs W_UK into q and W_UV after attention so kv_b_proj is NEVER expanded
-        # over all L cached tokens — constant O(1) kv_b_proj cost regardless of context!
-        if s == 1 and self.qk_rope_head_dim == 0:
+        # over all L cached tokens — constant O(s) kv_b_proj cost regardless of context!
+        if (s == 1 or (s <= 8 and topk_indices is None)) and self.qk_rope_head_dim == 0:
             # kv_b_proj.weight: (H * (Dk + Dv), kv_lora_rank) -> split W_UK, W_UV
             w_kv = self.kv_b_proj.weight.reshape(
                 self.num_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank
@@ -778,7 +877,7 @@ class Glm5NextAttention(nn.Module):
             w_uk = w_kv[:, : self.qk_nope_head_dim, :]   # (H, Dk, R)
             w_uv = w_kv[:, self.qk_nope_head_dim :, :]   # (H, Dv, R)
 
-            # q: (B, H, 1, Dk) -> q_abs: (B, H, 1, R)
+            # q: (B, H, s, Dk) -> q_abs: (B, H, s, R)
             q_abs = mx.matmul(q, w_uk[None, ...])
 
             if topk_indices is not None and b == 1:
@@ -793,10 +892,10 @@ class Glm5NextAttention(nn.Module):
             else:
                 c_all = k_pass[:, None, :, :]  # (B, 1, L, R)
                 ctx_latent = mx.fast.scaled_dot_product_attention(
-                    q_abs, c_all, c_all, scale=self.scale
+                    q_abs, c_all, c_all, scale=self.scale, mask="causal" if s > 1 else None
                 )
 
-            # ctx_latent: (B, H, 1, R) @ W_UV.T: (1, H, R, Dv) -> (B, H, 1, Dv)
+            # ctx_latent: (B, H, s, R) @ W_UV.T: (1, H, R, Dv) -> (B, H, s, Dv)
             out = mx.matmul(ctx_latent, w_uv.swapaxes(-1, -2)[None, ...])
         else:
             k, v = self._expand_kv(k_pass)
@@ -934,9 +1033,19 @@ class Glm5NextLanguageModel(nn.Module):
             h = mx.mean(streams, axis=2).astype(mx.float16)
             return self.norm(h)
 
-        # Chain fused (mhc_apply + next mhc_compute + next RMSNorm) across ALL 90 mHC sites!
+        def _attn_suh_pre(lyr: Glm5NextDecoderLayer) -> mx.array | None:
+            if (
+                lyr.block_type == "linear_attention"
+                and isinstance(lyr.self_attn.qkv_proj, EXL3Linear)
+                and (b * s) <= lyr.self_attn.qkv_proj.gemv_threshold
+            ):
+                return lyr.self_attn.qkv_proj["suh"]
+            return None
+
+        # Chain fused (mhc_apply + next mhc_compute + next RMSNorm [+ next qkv pre-Hadamard]) across ALL 90 sites!
         layer0 = self.layers[0]
-        post, comb, h = mhc_fused_compute_rmsnorm_metal(
+        suh0 = _attn_suh_pre(layer0)
+        res0 = mhc_fused_compute_rmsnorm_metal(
             streams,
             layer0.hc_attn_fn,
             layer0.hc_attn_base,
@@ -946,13 +1055,20 @@ class Glm5NextLanguageModel(nn.Module):
             sinkhorn_iters=layer0.hc_sinkhorn_iters,
             hc_eps=layer0.hc_eps,
             rms_norm_eps=layer0.rms_norm_eps,
+            suh_pre=suh0,
         )
+        if suh0 is not None:
+            post, comb, h, xh_qkv = res0
+        else:
+            post, comb, h = res0
+            xh_qkv = None
+
         topk_indices = None
         num_layers = len(self.layers)
         for idx, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             # Attention sub-block
             if layer.block_type == "linear_attention":
-                h = layer.self_attn(h, cache=layer_cache)
+                h = layer.self_attn(h, cache=layer_cache, xh_qkv=xh_qkv)
                 topk_indices = None
             else:
                 h, topk_indices = layer.self_attn(h, cache=layer_cache, prev_topk_indices=topk_indices)
@@ -978,8 +1094,9 @@ class Glm5NextLanguageModel(nn.Module):
 
             if idx + 1 < num_layers:
                 next_layer = self.layers[idx + 1]
-                # Transition: ffn mhc_apply + next layer attn mhc_compute + next input_layernorm
-                streams, post, comb, h = mhc_apply_and_next_rmsnorm_metal(
+                suh_next = _attn_suh_pre(next_layer)
+                # Transition: ffn mhc_apply + next layer attn mhc_compute + next input_layernorm [+ next qkv preHad]
+                res_n = mhc_apply_and_next_rmsnorm_metal(
                     streams,
                     h,
                     post,
@@ -992,7 +1109,13 @@ class Glm5NextLanguageModel(nn.Module):
                     sinkhorn_iters=next_layer.hc_sinkhorn_iters,
                     hc_eps=next_layer.hc_eps,
                     rms_norm_eps=next_layer.rms_norm_eps,
+                    suh_pre=suh_next,
                 )
+                if suh_next is not None:
+                    streams, post, comb, h, xh_qkv = res_n
+                else:
+                    streams, post, comb, h = res_n
+                    xh_qkv = None
             else:
                 streams = _mhc_apply(streams, h, post, comb)
 

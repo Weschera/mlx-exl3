@@ -21,6 +21,36 @@ import mlx.core as mx
 _GLM5_METAL_HEADER = r"""
 #include <metal_stdlib>
 using namespace metal;
+
+inline void fwht_128_simd(thread float& v0, thread float& v1, thread float& v2, thread float& v3, uint lane) {
+    float s0 = v0 + v1;
+    float d0 = v0 - v1;
+    float s1 = v2 + v3;
+    float d1 = v2 - v3;
+    float h0 = s0 + s1;
+    float h1 = d0 + d1;
+    float h2 = s0 - s1;
+    float h3 = d0 - d1;
+
+    #pragma unroll
+    for (uint stride = 1; stride < 32; stride <<= 1) {
+        float p0 = simd_shuffle_xor(h0, stride);
+        float p1 = simd_shuffle_xor(h1, stride);
+        float p2 = simd_shuffle_xor(h2, stride);
+        float p3 = simd_shuffle_xor(h3, stride);
+        float sign = (lane & stride) ? -1.0f : 1.0f;
+        h0 = sign * h0 + p0;
+        h1 = sign * h1 + p1;
+        h2 = sign * h2 + p2;
+        h3 = sign * h3 + p3;
+    }
+
+    constexpr float inv_sqrt_128 = 0.08838834764831845f;
+    v0 = h0 * inv_sqrt_128;
+    v1 = h1 * inv_sqrt_128;
+    v2 = h2 * inv_sqrt_128;
+    v3 = h3 * inv_sqrt_128;
+}
 """
 
 
@@ -484,9 +514,13 @@ def _get_mhc_apply_and_proj_kernel(hc_mult: int, rms_norm_eps: float):
     )
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def _get_mhc_sinkhorn_collapse_rmsnorm_kernel(
-    hc_mult: int, sinkhorn_iters: int, hc_eps: float, rms_norm_eps: float
+    hc_mult: int,
+    sinkhorn_iters: int,
+    hc_eps: float,
+    rms_norm_eps: float,
+    has_prehad: bool = False,
 ):
     out_p = 2 * hc_mult + hc_mult * hc_mult
     if hc_mult == 4:
@@ -577,6 +611,36 @@ def _get_mhc_sinkhorn_collapse_rmsnorm_kernel(
         }}
         """
 
+    prehad_d0 = """
+            float x0 = hn.x * float(suh_pre[d0 + 0u]);
+            float x1 = hn.y * float(suh_pre[d0 + 1u]);
+            float x2 = hn.z * float(suh_pre[d0 + 2u]);
+            float x3 = hn.w * float(suh_pre[d0 + 3u]);
+            fwht_128_simd(x0, x1, x2, x3, lane);
+            xh_out[ob + 0u] = T(x0);
+            xh_out[ob + 1u] = T(x1);
+            xh_out[ob + 2u] = T(x2);
+            xh_out[ob + 3u] = T(x3);
+    """ if has_prehad else ""
+
+    prehad_d = """
+            float x0 = hn.x * float(suh_pre[d + 0u]);
+            float x1 = hn.y * float(suh_pre[d + 1u]);
+            float x2 = hn.z * float(suh_pre[d + 2u]);
+            float x3 = hn.w * float(suh_pre[d + 3u]);
+            fwht_128_simd(x0, x1, x2, x3, lane);
+            xh_out[ob + 0u] = T(x0);
+            xh_out[ob + 1u] = T(x1);
+            xh_out[ob + 2u] = T(x2);
+            xh_out[ob + 3u] = T(x3);
+    """ if has_prehad else ""
+
+    inputs = ["streams", "proj_raw", "inv_rms", "base", "scale", "ln_weight"]
+    outputs = ["post_out", "comb_out", "h_normed"]
+    if has_prehad:
+        inputs.append("suh_pre")
+        outputs.append("xh_out")
+
     source = f"""
         constexpr int HC = {hc_mult};
         constexpr uint OUT_P = {out_p}u;
@@ -636,6 +700,7 @@ def _get_mhc_sinkhorn_collapse_rmsnorm_kernel(
             h_normed[ob + 1u] = T(hn.y);
             h_normed[ob + 2u] = T(hn.z);
             h_normed[ob + 3u] = T(hn.w);
+            {prehad_d0}
         }}
         for (uint d = d0 + 4096u; d < dim; d += 4096u) {{
             float4 h = float4(s_pre[0]) * (*(const device float4*)(streams + s_row_base + d));
@@ -652,12 +717,13 @@ def _get_mhc_sinkhorn_collapse_rmsnorm_kernel(
             h_normed[ob + 1u] = T(hn.y);
             h_normed[ob + 2u] = T(hn.z);
             h_normed[ob + 3u] = T(hn.w);
+            {prehad_d}
         }}
     """
     return mx.fast.metal_kernel(
-        name=f"glm5_mhc_sc_ln1k_h{hc_mult}_i{sinkhorn_iters}",
-        input_names=["streams", "proj_raw", "inv_rms", "base", "scale", "ln_weight"],
-        output_names=["post_out", "comb_out", "h_normed"],
+        name=f"glm5_mhc_sc_ln1k_h{hc_mult}_i{sinkhorn_iters}_ph{int(has_prehad)}",
+        input_names=inputs,
+        output_names=outputs,
         header=_GLM5_METAL_HEADER,
         source=source,
     )
@@ -675,16 +741,22 @@ def mhc_fused_compute_rmsnorm_metal(
     hc_eps: float,
     rms_norm_eps: float,
     out_dtype: mx.Dtype = mx.float16,
-) -> tuple[mx.array, mx.array, mx.array]:
-    """Compute mHC (post, comb, RMSNorm(collapsed)) in 2 fused Metal dispatches."""
+    suh_pre: mx.array | None = None,
+) -> tuple[mx.array, mx.array, mx.array] | tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Compute mHC (post, comb, RMSNorm(collapsed) [, preHad(h)]) in 2 fused Metal dispatches."""
     b, s, hc, d = streams.shape
     rows = b * s
+    use_prehad = suh_pre is not None and d % 128 == 0
     if d % 4 != 0 or fn.dtype != mx.float16:
         post, comb, h = mhc_fused_compute_metal(
             streams, fn, base, scale,
             hc_mult=hc_mult, sinkhorn_iters=sinkhorn_iters, hc_eps=hc_eps, rms_norm_eps=rms_norm_eps,
         )
-        return post, comb, mx.fast.rms_norm(h, ln_weight, rms_norm_eps)
+        hn = mx.fast.rms_norm(h, ln_weight, rms_norm_eps)
+        if suh_pre is not None:
+            from .kernels import hadamard_128
+            return post, comb, hn, hadamard_128(hn, pre_scale=suh_pre)
+        return post, comb, hn
 
     s2d = mx.contiguous(streams.reshape(rows, hc * d).astype(mx.float32))
     proj_kernel, out_p = _get_mhc_proj_multicore_kernel(hc_mult, rms_norm_eps)
@@ -695,22 +767,40 @@ def mhc_fused_compute_rmsnorm_metal(
         output_shapes=[(rows, out_p), (rows,)],
         output_dtypes=[mx.float32, mx.float32],
     )
-    sc_ln = _get_mhc_sinkhorn_collapse_rmsnorm_kernel(hc_mult, sinkhorn_iters, hc_eps, rms_norm_eps)
-    post, comb, h_norm = sc_ln(
-        inputs=[
-            s2d.reshape(rows, hc, d),
-            proj_raw,
-            inv_rms,
-            mx.contiguous(base.astype(mx.float32)),
-            mx.contiguous(scale.astype(mx.float32)),
-            mx.contiguous(ln_weight),
-        ],
+    sc_ln = _get_mhc_sinkhorn_collapse_rmsnorm_kernel(
+        hc_mult, sinkhorn_iters, hc_eps, rms_norm_eps, has_prehad=use_prehad
+    )
+    sc_inputs = [
+        s2d.reshape(rows, hc, d),
+        proj_raw,
+        inv_rms,
+        mx.contiguous(base.astype(mx.float32)),
+        mx.contiguous(scale.astype(mx.float32)),
+        mx.contiguous(ln_weight),
+    ]
+    out_shapes = [(rows, hc), (rows, hc, hc), (rows, d)]
+    out_dtypes = [mx.float32, mx.float32, out_dtype]
+    if use_prehad:
+        sc_inputs.append(mx.contiguous(suh_pre))
+        out_shapes.append((rows, d))
+        out_dtypes.append(out_dtype)
+
+    res = sc_ln(
+        inputs=sc_inputs,
         template=[("T", out_dtype)],
         grid=(rows * 1024, 1, 1),
         threadgroup=(1024, 1, 1),
-        output_shapes=[(rows, hc), (rows, hc, hc), (rows, d)],
-        output_dtypes=[mx.float32, mx.float32, out_dtype],
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
     )
+    if use_prehad:
+        post, comb, h_norm, xh = res
+        return post.reshape(b, s, hc), comb.reshape(b, s, hc, hc), h_norm.reshape(b, s, d), xh.reshape(b, s, d)
+    post, comb, h_norm = res
+    if suh_pre is not None:
+        from .kernels import hadamard_128
+        hn = h_norm.reshape(b, s, d)
+        return post.reshape(b, s, hc), comb.reshape(b, s, hc, hc), hn, hadamard_128(hn, pre_scale=suh_pre)
     return post.reshape(b, s, hc), comb.reshape(b, s, hc, hc), h_norm.reshape(b, s, d)
 
 
@@ -729,21 +819,20 @@ def mhc_apply_and_next_rmsnorm_metal(
     hc_eps: float,
     rms_norm_eps: float,
     out_dtype: mx.Dtype = mx.float16,
-) -> tuple[mx.array, mx.array, mx.array, mx.array]:
-    """Fuse prev mhc_apply + next mhc_compute + next RMSNorm into 2 Metal dispatches!
-
-    Returns `(new_streams, next_post, next_comb, next_h_normed)`.
-    """
+    suh_pre: mx.array | None = None,
+) -> tuple[mx.array, ...]:
+    """Fuse prev mhc_apply + next mhc_compute + next RMSNorm [+ next pre-Hadamard] into 2 Metal dispatches!"""
     b, s, hc, d = residual.shape
     rows = b * s
+    use_prehad = suh_pre is not None and d % 128 == 0
     if d % 4 != 0 or next_fn.dtype != mx.float16:
         new_streams = mhc_apply_metal(residual, block_out, prev_post, prev_comb)
-        post, comb, h_norm = mhc_fused_compute_rmsnorm_metal(
+        out_t = mhc_fused_compute_rmsnorm_metal(
             new_streams, next_fn, next_base, next_scale, next_ln_weight,
             hc_mult=hc_mult, sinkhorn_iters=sinkhorn_iters, hc_eps=hc_eps,
-            rms_norm_eps=rms_norm_eps, out_dtype=out_dtype,
+            rms_norm_eps=rms_norm_eps, out_dtype=out_dtype, suh_pre=suh_pre,
         )
-        return new_streams, post, comb, h_norm
+        return (new_streams, *out_t)
 
     ap_kernel, out_p = _get_mhc_apply_and_proj_kernel(hc_mult, rms_norm_eps)
     new_s, proj_raw, inv_rms = ap_kernel(
@@ -759,22 +848,52 @@ def mhc_apply_and_next_rmsnorm_metal(
         output_shapes=[(rows, hc, d), (rows, out_p), (rows,)],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
-    sc_ln = _get_mhc_sinkhorn_collapse_rmsnorm_kernel(hc_mult, sinkhorn_iters, hc_eps, rms_norm_eps)
-    post, comb, h_norm = sc_ln(
-        inputs=[
-            new_s,
-            proj_raw,
-            inv_rms,
-            mx.contiguous(next_base.astype(mx.float32)),
-            mx.contiguous(next_scale.astype(mx.float32)),
-            mx.contiguous(next_ln_weight),
-        ],
+    sc_ln = _get_mhc_sinkhorn_collapse_rmsnorm_kernel(
+        hc_mult, sinkhorn_iters, hc_eps, rms_norm_eps, has_prehad=use_prehad
+    )
+    sc_inputs = [
+        new_s,
+        proj_raw,
+        inv_rms,
+        mx.contiguous(next_base.astype(mx.float32)),
+        mx.contiguous(next_scale.astype(mx.float32)),
+        mx.contiguous(next_ln_weight),
+    ]
+    out_shapes = [(rows, hc), (rows, hc, hc), (rows, d)]
+    out_dtypes = [mx.float32, mx.float32, out_dtype]
+    if use_prehad:
+        sc_inputs.append(mx.contiguous(suh_pre))
+        out_shapes.append((rows, d))
+        out_dtypes.append(out_dtype)
+
+    res = sc_ln(
+        inputs=sc_inputs,
         template=[("T", out_dtype)],
         grid=(rows * 1024, 1, 1),
         threadgroup=(1024, 1, 1),
-        output_shapes=[(rows, hc), (rows, hc, hc), (rows, d)],
-        output_dtypes=[mx.float32, mx.float32, out_dtype],
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
     )
+    if use_prehad:
+        post, comb, h_norm, xh = res
+        return (
+            new_s.reshape(b, s, hc, d),
+            post.reshape(b, s, hc),
+            comb.reshape(b, s, hc, hc),
+            h_norm.reshape(b, s, d),
+            xh.reshape(b, s, d),
+        )
+    post, comb, h_norm = res
+    if suh_pre is not None:
+        from .kernels import hadamard_128
+        hn = h_norm.reshape(b, s, d)
+        return (
+            new_s.reshape(b, s, hc, d),
+            post.reshape(b, s, hc),
+            comb.reshape(b, s, hc, hc),
+            hn,
+            hadamard_128(hn, pre_scale=suh_pre),
+        )
     return (
         new_s.reshape(b, s, hc, d),
         post.reshape(b, s, hc),
@@ -1068,3 +1187,313 @@ def kda_fused_metal(
         output_dtypes=[q.dtype, mx.float32],
     )
     return out, state_out
+
+
+# ---------------------------------------------------------------------------
+# 4. Mega-Fused KDA Kernel (conv1d+silu + forget_gate + sigmoid(beta) +
+#    L2-norm + KDA state recurrence + o_norm + optional o_proj pre-Hadamard!)
+#    Eliminates ~11 Metal dispatches per KDA layer (= 374 dispatches/token)!
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=32)
+def _get_kda_mega_fused_kernel(
+    head_dim: int,
+    conv_k: int,
+    has_prehad: bool,
+    gate_lower_bound: float | None,
+    rms_norm_eps: float,
+):
+    if head_dim % 32 != 0:
+        raise ValueError(f"kda_mega_fused_metal requires head_dim divisible by 32, got {head_dim}")
+    dk_grp_n = 4
+    if head_dim % dk_grp_n != 0:
+        raise ValueError(f"head_dim={head_dim} must be divisible by {dk_grp_n}")
+    dk_t = head_dim // dk_grp_n
+    inv_sqrt_d = head_dim ** -0.5
+    d_warps = head_dim // 32
+
+    if gate_lower_bound is None:
+        forget_expr = """
+                float g_in = float(fg_raw[(tok * H + h) * D + dv]) + dt_b;
+                float g_sp = (g_in > 20.0f) ? g_in : log(1.0f + exp(g_in));
+                s_g[dv] = exp(-decay_rate * g_sp);
+        """
+    else:
+        forget_expr = f"""
+                float g_in = float(fg_raw[(tok * H + h) * D + dv]) + dt_b;
+                float g_val = {float(gate_lower_bound)}f / (1.0f + exp(-(decay_rate * g_in)));
+                s_g[dv] = exp(g_val);
+        """
+
+    if has_prehad and head_dim == 128:
+        prehad_code = """
+            if (tid < 32u) {
+                uint ob = (tok * H + h) * D + tid * 4u;
+                uint sb = h * D + tid * 4u;
+                float y0 = s_out[tid * 4u + 0u] * float(suh_o[sb + 0u]);
+                float y1 = s_out[tid * 4u + 1u] * float(suh_o[sb + 1u]);
+                float y2 = s_out[tid * 4u + 2u] * float(suh_o[sb + 2u]);
+                float y3 = s_out[tid * 4u + 3u] * float(suh_o[sb + 3u]);
+                fwht_128_simd(y0, y1, y2, y3, tid);
+                out[ob + 0u] = T(y0);
+                out[ob + 1u] = T(y1);
+                out[ob + 2u] = T(y2);
+                out[ob + 3u] = T(y3);
+            }
+        """
+    else:
+        prehad_code = """
+            if (dk_grp == 0u) {
+                out[(tok * H + h) * D + dv] = T(s_out[dv]);
+            }
+        """
+
+    inputs = [
+        "mixed_qkv",
+        "conv_state_in",
+        "conv_w",
+        "fg_raw",
+        "dt_bias",
+        "a_log",
+        "beta_raw",
+        "gate",
+        "o_norm_w",
+        "state_in",
+    ]
+    if has_prehad and head_dim == 128:
+        inputs.append("suh_o")
+
+    sum_warps_w = " + ".join(f"s_w[{w}u]" for w in range(d_warps))
+    sum_warps_w2 = " + ".join(f"s_w2[{w}u]" for w in range(d_warps))
+
+    source = f"""
+        constexpr uint D = {head_dim}u;
+        constexpr uint DK_G = {dk_grp_n}u;
+        constexpr uint DK_T = {dk_t}u;
+        constexpr uint CK = {conv_k}u;
+        constexpr uint CKM1 = {conv_k - 1}u;
+        constexpr float INV_SQRT_D = {inv_sqrt_d}f;
+        constexpr float RMS_EPS = {rms_norm_eps}f;
+
+        uint dv     = thread_position_in_threadgroup.x; // 0..D-1
+        uint dk_grp = thread_position_in_threadgroup.y; // 0..3
+        uint tid    = dk_grp * D + dv;
+        uint lane   = dv & 31u;
+        uint d_warp = dv >> 5;
+
+        uint bh = threadgroup_position_in_grid.x;
+        uint S = uint(mixed_qkv_shape[1]);
+        uint H = uint(a_log_shape[0]);
+        uint QKV_DIM = H * D;
+        uint CONV_DIM = 3u * QKV_DIM;
+        uint b = bh / H;
+        uint h = bh % H;
+
+        // Load KDA recurrent state into registers ONCE across all S tokens
+        uint state_bh_base = bh * D * D;
+        float st[DK_T];
+        #pragma unroll
+        for (uint i = 0u; i < DK_T; ++i) {{
+            uint dk = dk_grp * DK_T + i;
+            st[i] = float(state_in[state_bh_base + dk * D + dv]);
+        }}
+
+        // Load causal conv1d ring buffer for Q (dk_grp=0), K (dk_grp=1), V (dk_grp=2)
+        float cw[CK];
+        float cbuf[CKM1];
+        uint chan = dk_grp * QKV_DIM + h * D + dv;
+        if (dk_grp < 3u) {{
+            #pragma unroll
+            for (uint j = 0u; j < CK; ++j) cw[j] = float(conv_w[chan * CK + j]);
+            #pragma unroll
+            for (uint j = 0u; j < CKM1; ++j) cbuf[j] = float(conv_state_in[(b * CKM1 + j) * CONV_DIM + chan]);
+        }}
+        float decay_rate = exp(float(a_log[h]));
+        float dt_b = (dk_grp == 3u) ? float(dt_bias[h * D + dv]) : 0.0f;
+        float on_w = (dk_grp == 0u) ? float(o_norm_w[dv]) : 0.0f;
+
+        threadgroup float s_q[D];
+        threadgroup float s_k[D];
+        threadgroup float s_v[D];
+        threadgroup float s_g[D];
+        threadgroup float s_out[D];
+        threadgroup float s_red[DK_G][D];
+        threadgroup float s_w[{d_warps}];
+        threadgroup float s_w2[{d_warps}];
+
+        for (uint t = 0u; t < S; ++t) {{
+            uint tok = b * S + t;
+
+            // 1. Causal conv1d + SiLU (Q/K/V) and Forget Gate in parallel across dk_grp 0..3
+            if (dk_grp < 3u) {{
+                float cur = float(mixed_qkv[tok * CONV_DIM + chan]);
+                float acc = cur * cw[CKM1];
+                #pragma unroll
+                for (uint j = 0u; j < CKM1; ++j) acc = fma(cbuf[j], cw[j], acc);
+                #pragma unroll
+                for (uint j = 0u; j < CKM1 - 1u; ++j) cbuf[j] = cbuf[j + 1u];
+                cbuf[CKM1 - 1u] = cur;
+                float val = acc / (1.0f + exp(-acc));
+                if (dk_grp == 0u) s_q[dv] = val;
+                else if (dk_grp == 1u) s_k[dv] = val;
+                else s_v[dv] = val;
+            }} else {{
+                {forget_expr}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // 2. L2-normalize s_q (dk_grp=0) and s_k (dk_grp=1) in parallel
+            if (dk_grp == 0u) {{
+                float qv = s_q[dv];
+                float qs = simd_sum(qv * qv);
+                if (lane == 0u) s_w[d_warp] = qs;
+            }} else if (dk_grp == 1u) {{
+                float kv = s_k[dv];
+                float ks = simd_sum(kv * kv);
+                if (lane == 0u) s_w2[d_warp] = ks;
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (dk_grp == 0u) {{
+                float qtot = {sum_warps_w};
+                s_q[dv] = (s_q[dv] / sqrt(qtot + 1e-6f)) * INV_SQRT_D;
+            }} else if (dk_grp == 1u) {{
+                float ktot = {sum_warps_w2};
+                s_k[dv] = s_k[dv] / sqrt(ktot + 1e-6f);
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // 3. Decay state in registers & compute kv_mem
+            float p_kv = 0.0f;
+            #pragma unroll
+            for (uint i = 0u; i < DK_T; ++i) {{
+                uint dk = dk_grp * DK_T + i;
+                st[i] *= s_g[dk];
+                p_kv = fma(st[i], s_k[dk], p_kv);
+            }}
+            s_red[dk_grp][dv] = p_kv;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float kv_mem = s_red[0][dv] + s_red[1][dv] + s_red[2][dv] + s_red[3][dv];
+            float b_raw = float(beta_raw[tok * H + h]);
+            float beta_val = 1.0f / (1.0f + exp(-b_raw));
+            float delta = (s_v[dv] - kv_mem) * beta_val;
+
+            // 4. Update state in registers & compute core_out
+            float p_out = 0.0f;
+            #pragma unroll
+            for (uint i = 0u; i < DK_T; ++i) {{
+                uint dk = dk_grp * DK_T + i;
+                st[i] = fma(s_k[dk], delta, st[i]);
+                p_out = fma(st[i], s_q[dk], p_out);
+            }}
+            s_red[dk_grp][dv] = p_out;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // 5. Fused o_norm (FP32 RMSNorm + weight + sigmoid(gate))
+            if (dk_grp == 0u) {{
+                float o_val = s_red[0][dv] + s_red[1][dv] + s_red[2][dv] + s_red[3][dv];
+                float os = simd_sum(o_val * o_val);
+                if (lane == 0u) s_w[d_warp] = os;
+                s_out[dv] = o_val;
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (dk_grp == 0u) {{
+                float ot = {sum_warps_w};
+                float inv_r = rsqrt(ot / float(D) + RMS_EPS);
+                float gv = float(gate[(tok * H + h) * D + dv]);
+                s_out[dv] = s_out[dv] * inv_r * on_w * (1.0f / (1.0f + exp(-gv)));
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // 6. Optional fused o_proj pre-Hadamard (H_128)!
+            {prehad_code}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+
+        // Write updated conv_state and recurrent state ONCE!
+        if (dk_grp < 3u) {{
+            #pragma unroll
+            for (uint j = 0u; j < CKM1; ++j) conv_state_out[(b * CKM1 + j) * CONV_DIM + chan] = T(cbuf[j]);
+        }}
+        #pragma unroll
+        for (uint i = 0u; i < DK_T; ++i) {{
+            uint dk = dk_grp * DK_T + i;
+            state_out[state_bh_base + dk * D + dv] = st[i];
+        }}
+    """
+    glb_tag = "none" if gate_lower_bound is None else str(gate_lower_bound).replace("-", "m").replace(".", "p")
+    return mx.fast.metal_kernel(
+        name=f"glm5_kda_mega_d{head_dim}_k{conv_k}_ph{int(has_prehad and head_dim == 128)}_g{glb_tag}",
+        input_names=inputs,
+        output_names=["out", "conv_state_out", "state_out"],
+        header=_GLM5_METAL_HEADER,
+        source=source,
+    )
+
+
+def kda_mega_fused_metal(
+    mixed_qkv: mx.array,
+    conv_state: mx.array | None,
+    conv_w: mx.array,
+    fg_raw: mx.array,
+    dt_bias: mx.array,
+    a_log: mx.array,
+    beta_raw: mx.array,
+    gate: mx.array,
+    o_norm_w: mx.array,
+    state: mx.array | None,
+    *,
+    num_heads: int,
+    head_dim: int,
+    conv_kernel_size: int = 4,
+    gate_lower_bound: float | None = None,
+    rms_norm_eps: float = 1e-5,
+    suh_o: mx.array | None = None,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Mega-fused KDA: conv1d+silu + forget_gate + beta + recurrence + o_norm (+ optional o_proj preHad)."""
+    b, s, conv_dim = mixed_qkv.shape
+    qkv_dim = num_heads * head_dim
+    dtype = mixed_qkv.dtype
+    if conv_state is None:
+        conv_state_in = mx.zeros((b, conv_kernel_size - 1, conv_dim), dtype=dtype)
+    else:
+        conv_state_in = mx.contiguous(conv_state.astype(dtype))
+    if state is None:
+        state_in = mx.zeros((b, num_heads, head_dim, head_dim), dtype=mx.float32)
+    else:
+        state_in = mx.contiguous(state.astype(mx.float32))
+
+    use_prehad = suh_o is not None and head_dim == 128
+    kernel = _get_kda_mega_fused_kernel(
+        head_dim, conv_kernel_size, use_prehad, gate_lower_bound, rms_norm_eps
+    )
+    inputs = [
+        mx.contiguous(mixed_qkv),
+        conv_state_in,
+        mx.contiguous(conv_w),
+        mx.contiguous(fg_raw),
+        mx.contiguous(dt_bias.astype(mx.float32)),
+        mx.contiguous(a_log.astype(mx.float32)),
+        mx.contiguous(beta_raw),
+        mx.contiguous(gate),
+        mx.contiguous(o_norm_w.astype(mx.float32)),
+        state_in,
+    ]
+    if use_prehad:
+        inputs.append(mx.contiguous(suh_o))
+
+    out, conv_state_out, state_out = kernel(
+        inputs=inputs,
+        template=[("T", dtype)],
+        grid=(b * num_heads * head_dim, 4, 1),
+        threadgroup=(head_dim, 4, 1),
+        output_shapes=[
+            (b, s, qkv_dim),
+            (b, conv_kernel_size - 1, conv_dim),
+            (b, num_heads, head_dim, head_dim),
+        ],
+        output_dtypes=[dtype, dtype, mx.float32],
+    )
+    return out, conv_state_out, state_out

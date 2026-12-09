@@ -422,3 +422,73 @@ def test_glm5_next_nocache_streaming_loader_bit_exact(tmp_path: Path):
     y_nc = m_nc(tokens)
     mx.eval(y_std, y_nc)
     np.testing.assert_array_equal(np.array(y_std), np.array(y_nc))
+
+
+@pytest.mark.parametrize(("gate_lower_bound", "seq_len"), [(-5.0, 1), (-5.0, 5), (None, 1)])
+def test_kda_mega_fused_metal_parity(gate_lower_bound: float | None, seq_len: int):
+    """Verify mega-fused KDA (conv1d+silu + forget_gate + beta + recurrence + o_norm + o_proj preHad)."""
+    from mlx_exl3.glm5_kernels import kda_fused_metal, kda_mega_fused_metal
+    from mlx_exl3.kernels import hadamard_128
+    from mlx_exl3.models.glm5_next import Glm5LayerCache, Glm5NextLinearAttention
+
+    args = Glm5NextModelArgs(
+        hidden_size=256,
+        linear_num_heads=4,
+        linear_head_dim=128,
+        linear_conv_kernel_size=4,
+        linear_gate_lower_bound=gate_lower_bound,
+        num_hidden_layers=1,
+        layer_types=["linear_attention"],
+        mlp_layer_types=["dense"],
+        indexer_types=["none"],
+    )
+    kda = Glm5NextLinearAttention(args, 0)
+    rng = np.random.default_rng(4242 + seq_len)
+    for m in (kda.f_a_proj, kda.f_b_proj, kda.g_a_proj, kda.g_b_proj, kda.b_proj, kda.conv1d):
+        m.weight = mx.array((rng.standard_normal(m.weight.shape) * 0.05).astype(np.float16))
+    kda.dt_bias = mx.array((rng.standard_normal(kda.dt_bias.shape) * 0.1).astype(np.float32))
+    kda.A_log = mx.array((rng.standard_normal(kda.A_log.shape) * 0.1).astype(np.float32))
+    kda.o_norm.weight = mx.array((1.0 + rng.standard_normal(kda.o_norm.weight.shape) * 0.1).astype(np.float32))
+
+    b, h, d = 1, 4, 128
+    mixed_qkv = mx.array((rng.standard_normal((b, seq_len, 3 * h * d)) * 0.3).astype(np.float16))
+    hs = mx.array((rng.standard_normal((b, seq_len, 256)) * 0.3).astype(np.float16))
+    conv_st = mx.array((rng.standard_normal((b, 3, 3 * h * d)) * 0.3).astype(np.float16))
+    kda_st = mx.array((rng.standard_normal((b, h, d, d)) * 0.1).astype(np.float32))
+    suh_o = mx.array(rng.choice([-1.0, 1.0], size=(h * d,)).astype(np.float16))
+    mx.eval(mixed_qkv, hs, conv_st, kda_st, suh_o, kda.parameters())
+
+    c_ref = Glm5LayerCache(2)
+    c_ref[0] = conv_st
+    c_ref[1] = kda_st
+    qkv = kda._causal_conv1d_silu(mixed_qkv, c_ref)
+    q, k, v = [t.reshape(b, seq_len, h, d) for t in mx.split(qkv, 3, axis=-1)]
+    g = kda._forget_gate(hs)
+    beta = mx.sigmoid(kda.b_proj(hs).astype(mx.float32))
+    co, ns_ref = kda_fused_metal(q, k, v, g, beta, c_ref[1])
+    gate = kda.g_b_proj(kda.g_a_proj(hs)).reshape(b, seq_len, h, d)
+    o_ref = hadamard_128(kda.o_norm(co, gate).reshape(b, seq_len, h * d), pre_scale=suh_o)
+
+    w = kda.conv1d.weight.reshape(3 * h * d, 4)
+    o_m, cs_m, ns_m = kda_mega_fused_metal(
+        mixed_qkv,
+        conv_st,
+        w,
+        kda.f_b_proj(kda.f_a_proj(hs)),
+        kda.dt_bias,
+        kda.A_log,
+        kda.b_proj(hs),
+        gate.reshape(b, seq_len, h * d),
+        kda.o_norm.weight,
+        kda_st,
+        num_heads=h,
+        head_dim=d,
+        conv_kernel_size=4,
+        gate_lower_bound=gate_lower_bound,
+        rms_norm_eps=kda.o_norm.eps,
+        suh_o=suh_o,
+    )
+    mx.eval(o_ref, c_ref[0], ns_ref, o_m, cs_m, ns_m)
+    np.testing.assert_allclose(np.array(o_m.astype(mx.float32)), np.array(o_ref.astype(mx.float32)), rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(np.array(cs_m.astype(mx.float32)), np.array(c_ref[0].astype(mx.float32)), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.array(ns_m), np.array(ns_ref), rtol=2e-2, atol=1e-2)
