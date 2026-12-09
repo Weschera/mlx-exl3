@@ -53,6 +53,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         args.model,
         revision=args.revision,
         memory_limit_gb=args.mem_limit_gb,
+        mtp_path=args.mtp_path,
     )
     print(
         f"Loaded {info.model_type} ({info.num_exl3_layers} EXL3 layers, {info.total_gb:.2f} GB"
@@ -64,6 +65,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
     if draft_model is not None and spec_req == "none":
         spec_req = "draft"
     spec_mode = resolve_speculative_mode(model, mode=spec_req, draft_model=draft_model)
+    draft_tokens = args.draft_tokens if args.draft_tokens is not None else (1 if spec_mode == "mtp" else 3)
     if args.warmup:
         t_w = time.perf_counter()
         warmup_model(model)
@@ -79,7 +81,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
     last_resp = None
     if spec_mode != "none":
         print(
-            f"Speculative decoding: {spec_mode} (draft_tokens={args.draft_tokens})",
+            f"Speculative decoding: {spec_mode} (draft_tokens={draft_tokens})",
             file=sys.stderr,
         )
         stream = stream_generate_speculative(
@@ -90,7 +92,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             temp=args.temp,
             top_p=args.top_p,
             mode=spec_mode,
-            num_draft_tokens=args.draft_tokens,
+            num_draft_tokens=draft_tokens,
             draft_model=draft_model,
         )
     else:
@@ -126,6 +128,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         args.model,
         revision=args.revision,
         memory_limit_gb=args.mem_limit_gb,
+        mtp_path=args.mtp_path,
     )
     model_id = args.model_id or info.model_path.name
     draft_model = _load_optional_draft_model(args)
@@ -133,13 +136,14 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     if draft_model is not None and spec_req == "none":
         spec_req = "draft"
     spec_mode = resolve_speculative_mode(model, mode=spec_req, draft_model=draft_model)
+    draft_tokens = args.draft_tokens if args.draft_tokens is not None else (1 if spec_mode == "mtp" else 3)
     if not args.no_warmup:
         t_w = time.perf_counter()
         warmup_model(model)
         print(f"Warmed up Metal kernels in {time.perf_counter() - t_w:.1f}s", file=sys.stderr)
     print(
         f"Serving {model_id} ({info.model_type}, {info.num_exl3_layers} EXL3 layers, "
-        f"{info.total_gb:.2f} GB, speculative={spec_mode}) on http://{args.host}:{args.port}/v1",
+        f"{info.total_gb:.2f} GB, speculative={spec_mode}, draft_tokens={draft_tokens}) on http://{args.host}:{args.port}/v1",
         file=sys.stderr,
     )
     app = create_app(
@@ -147,7 +151,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         tokenizer,
         model_id=model_id,
         speculative_mode=spec_mode,
-        num_draft_tokens=args.draft_tokens,
+        num_draft_tokens=draft_tokens,
         draft_model=draft_model,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
@@ -237,8 +241,9 @@ def main(argv: list[str] | None = None) -> int:
         default="none",
         help="Speculative decoding mode (auto uses native MTP if present, else zero-RAM ngram)",
     )
-    p_gen.add_argument("--draft-tokens", type=int, default=3, help="Max speculative draft tokens per step (default: 3 -> M=4 verify)")
+    p_gen.add_argument("--draft-tokens", type=int, default=None, help="Max speculative draft tokens per step (default: 1 for mtp, 3 for ngram/draft)")
     p_gen.add_argument("--draft-model", default=None, help="Optional external draft model path or HF repo ID")
+    p_gen.add_argument("--mtp-path", default=None, help="Optional sidecar .safetensors file/dir containing native MTP layer weights")
     p_gen.add_argument("--mem-limit-gb", type=float, default=None)
     p_gen.set_defaults(func=_cmd_generate)
 
@@ -255,8 +260,9 @@ def main(argv: list[str] | None = None) -> int:
         default="none",
         help="Speculative decoding mode (auto uses native MTP if present, else zero-RAM ngram)",
     )
-    p_srv.add_argument("--draft-tokens", type=int, default=3, help="Max speculative draft tokens per step")
+    p_srv.add_argument("--draft-tokens", type=int, default=None, help="Max speculative draft tokens per step (default: 1 for mtp, 3 for ngram/draft)")
     p_srv.add_argument("--draft-model", default=None, help="Optional external draft model path or HF repo ID")
+    p_srv.add_argument("--mtp-path", default=None, help="Optional sidecar .safetensors file/dir containing native MTP layer weights")
     p_srv.add_argument("--mem-limit-gb", type=float, default=None)
     p_srv.set_defaults(func=_cmd_serve)
 

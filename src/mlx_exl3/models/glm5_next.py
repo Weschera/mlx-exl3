@@ -1329,13 +1329,16 @@ class Glm5NextModel(nn.Module):
         hidden_states: mx.array,
         next_tokens: mx.array,
         mtp_cache: Glm5LayerCache | None = None,
+        *,
+        last_only: bool = False,
     ) -> tuple[mx.array, mx.array]:
         """Run native MTP layer on `(hidden_states, next_tokens)` -> `(logits, normed_hidden)`."""
         if self.mtp is None:
             raise RuntimeError("MTP layer is not enabled/loaded on this Glm5NextModel")
         next_embeds = self.model.language_model.embed_tokens(next_tokens).astype(hidden_states.dtype)
         _h, normed = self.mtp(hidden_states, next_embeds, cache=mtp_cache)
-        return self.project_logits(normed), normed
+        proj_in = normed[:, -1:, :] if last_only else normed
+        return self.project_logits(proj_in), normed
 
     def __call__(
         self,

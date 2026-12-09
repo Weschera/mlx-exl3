@@ -2229,6 +2229,167 @@ def _get_dense_gu_splitk_s2_kernel(split_k: int, swiglu_limit: float):
     )
 
 
+@lru_cache(maxsize=128)
+def _get_dense_gu_splitk_s1_multirow_kernel(
+    bits: int,
+    is_half: bool,
+    cb: int,
+    split_k: int,
+    u_step: int,
+    rows: int,
+):
+    nw = 4 * (2 * bits + 1) if is_half else 8 * bits
+    is_half_str = "true" if is_half else "false"
+    if cb == 2:
+        init_acc = "\n".join(
+            f"        float2 acc0_{r} = float2(0.0f), acc1_{r} = float2(0.0f), xs_{r} = float2(0.0f);"
+            for r in range(rows)
+        )
+        inner_rows = "\n".join(
+            f"""                {{
+                    uint kb = {r}u * in_dim + (k_tile + u) * 16u + r0;
+                    float2 x01 = float2(load_half2(x_buf + kb));
+                    float2 x23 = float2(load_half2(x_buf + kb + 8u));
+                    xs_{r} += x01 + x23;
+                    acc0_{r} = fma(w01, x01, acc0_{r});
+                    acc0_{r} = fma(w23, x23, acc0_{r});
+                    acc1_{r} = fma(w45, x01, acc1_{r});
+                    acc1_{r} = fma(w67, x23, acc1_{r});
+                }}"""
+            for r in range(rows)
+        )
+        reduce_rows = "\n".join(
+            f"""        {{
+            float xs = xs_{r}.x + xs_{r}.y;
+            float a0 = (acc0_{r}.x + acc0_{r}.y) * 6.9296875f + xs * (-10.3828125f);
+            float a1 = (acc1_{r}.x + acc1_{r}.y) * 6.9296875f + xs * (-10.3828125f);
+            a0 += simd_shuffle_xor(a0, 1); a0 += simd_shuffle_xor(a0, 2);
+            a1 += simd_shuffle_xor(a1, 1); a1 += simd_shuffle_xor(a1, 2);
+            if ((lane & 3u) == 0u) {{
+                uint p_base = (({r}u * 2u + is_up) * SPLIT_K + k_part) * out_dim + n_block * 128u + sub_n * 16u;
+                partials[p_base + c0] = a0;
+                partials[p_base + c1] = a1;
+            }}
+        }}"""
+            for r in range(rows)
+        )
+        loop_code = f"""
+{init_acc}
+        for (uint k_tile = k_start; k_tile < k_end; k_tile += {u_step}u) {{
+            #pragma unroll
+            for (uint u = 0u; u < {u_step}u; ++u, tile_ptr += 8u * NW) {{
+                uint32_t win[8];
+                exl3_extract_w8_dev<BITS, IS_HALF>(tile_ptr, plan, win);
+                float2 w01 = float2(exl3_mul1_raw_2(win[0], win[1]));
+                float2 w23 = float2(exl3_mul1_raw_2(win[2], win[3]));
+                float2 w45 = float2(exl3_mul1_raw_2(win[4], win[5]));
+                float2 w67 = float2(exl3_mul1_raw_2(win[6], win[7]));
+{inner_rows}
+            }}
+        }}
+{reduce_rows}
+        """
+    else:
+        init_acc = "\n".join(
+            f"        float2 acc0_{r} = float2(0.0f), acc1_{r} = float2(0.0f);"
+            for r in range(rows)
+        )
+        init_h = "\n".join(
+            f"            half2 h0_{r} = half2(0.0h), h1_{r} = half2(0.0h);"
+            for r in range(rows)
+        )
+        inner_rows = "\n".join(
+            f"""                {{
+                    uint kb = {r}u * in_dim + (k_tile + u) * 16u + r0;
+                    half2 x01 = load_half2(x_buf + kb);
+                    half2 x23 = load_half2(x_buf + kb + 8u);
+                    h0_{r} = fma(w01, x01, h0_{r});
+                    h0_{r} = fma(w23, x23, h0_{r});
+                    h1_{r} = fma(w45, x01, h1_{r});
+                    h1_{r} = fma(w67, x23, h1_{r});
+                }}"""
+            for r in range(rows)
+        )
+        flush_h = "\n".join(
+            f"            acc0_{r} += float2(h0_{r}); acc1_{r} += float2(h1_{r});"
+            for r in range(rows)
+        )
+        reduce_rows = "\n".join(
+            f"""        {{
+            float a0 = acc0_{r}.x + acc0_{r}.y;
+            float a1 = acc1_{r}.x + acc1_{r}.y;
+            a0 += simd_shuffle_xor(a0, 1); a0 += simd_shuffle_xor(a0, 2);
+            a1 += simd_shuffle_xor(a1, 1); a1 += simd_shuffle_xor(a1, 2);
+            if ((lane & 3u) == 0u) {{
+                uint p_base = (({r}u * 2u + is_up) * SPLIT_K + k_part) * out_dim + n_block * 128u + sub_n * 16u;
+                partials[p_base + c0] = a0;
+                partials[p_base + c1] = a1;
+            }}
+        }}"""
+            for r in range(rows)
+        )
+        loop_code = f"""
+{init_acc}
+        for (uint k_tile = k_start; k_tile < k_end; k_tile += {u_step}u) {{
+{init_h}
+            #pragma unroll
+            for (uint u = 0u; u < {u_step}u; ++u, tile_ptr += 8u * NW) {{
+                uint32_t win[8];
+                exl3_extract_w8_dev<BITS, IS_HALF>(tile_ptr, plan, win);
+                half2 w01 = exl3_decode_2<CB>(win[0], win[1]);
+                half2 w23 = exl3_decode_2<CB>(win[2], win[3]);
+                half2 w45 = exl3_decode_2<CB>(win[4], win[5]);
+                half2 w67 = exl3_decode_2<CB>(win[6], win[7]);
+{inner_rows}
+            }}
+{flush_h}
+        }}
+{reduce_rows}
+        """
+
+    source = f"""
+        constexpr int BITS = {bits};
+        constexpr bool IS_HALF = {is_half_str};
+        constexpr int CB = {cb};
+        constexpr uint NW = {nw}u;
+        constexpr uint SPLIT_K = {split_k}u;
+
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u;
+        uint sub_n = tid >> 5;
+        uint n_block = threadgroup_position_in_grid.x;
+        uint k_part = threadgroup_position_in_grid.y;
+        uint is_up = threadgroup_position_in_grid.z;
+
+        uint n_blocks = uint(tg_shape[0]);
+        uint k_tiles = uint(tg_shape[1]);
+        uint in_dim = k_tiles * 16u;
+        uint out_dim = n_blocks * 128u;
+
+        uint k_per = k_tiles / SPLIT_K;
+        uint k_start = k_part * k_per;
+        uint k_end = k_start + k_per;
+
+        Exl3LanePlan plan = make_lane_plan<BITS, IS_HALF>(lane);
+        uint r0 = (lane & 3u) * 2u;
+        uint c0 = lane >> 2;
+        uint c1 = c0 + 8u;
+
+        const device T* x_buf = (is_up == 0u) ? xh_g : xh_u;
+        const device uint32_t* t_buf = (is_up == 0u) ? tg : tu;
+        const device uint32_t* tile_ptr = t_buf + ((n_block * k_tiles + k_start) * 8u + sub_n) * NW;
+
+        {loop_code}
+    """
+    return mx.fast.metal_kernel(
+        name=f"exl3_dense_gu_mr_s1_m{rows}_b{bits}_h{int(is_half)}_cb{cb}_sk{split_k}_u{u_step}",
+        input_names=["xh_g", "xh_u", "tg", "tu"],
+        output_names=["partials"],
+        header=_EXL3_METAL_HEADER,
+        source=source,
+    )
+
+
 def exl3_dense_gate_up_swiglu_prehad(
     xh_gate: mx.array,
     xh_up: mx.array,
@@ -2246,10 +2407,13 @@ def exl3_dense_gate_up_swiglu_prehad(
     spec = bitrate_from_trellis_width(packed_u16)
     rows = xh_gate.shape[0]
 
-    # Pick Split-K so total TGs (n_blocks * split_k * rows * 2) saturate all GPU cores
-    if n_blocks * rows * 2 <= 64 and k_tiles >= 64 and k_tiles % 4 == 0:
+    use_multirow = 2 <= rows <= 4
+    z_grid = 2 if use_multirow else (rows * 2)
+
+    # Pick Split-K so total TGs (n_blocks * split_k * z_grid) saturate all GPU cores
+    if n_blocks * z_grid <= 64 and k_tiles >= 64 and k_tiles % 4 == 0:
         split_k = 4
-    elif n_blocks * rows * 2 <= 128 and k_tiles >= 32 and k_tiles % 2 == 0:
+    elif n_blocks * z_grid <= 128 and k_tiles >= 32 and k_tiles % 2 == 0:
         split_k = 2
     else:
         split_k = 1
@@ -2257,7 +2421,13 @@ def exl3_dense_gate_up_swiglu_prehad(
     k_per = k_tiles // split_k
     u_step = 4 if k_per % 4 == 0 else (2 if k_per % 2 == 0 else 1)
 
-    k1 = _get_dense_gu_splitk_s1_kernel(spec.bits, spec.is_half, int(codebook), split_k, u_step)
+    if use_multirow:
+        k1 = _get_dense_gu_splitk_s1_multirow_kernel(
+            spec.bits, spec.is_half, int(codebook), split_k, u_step, rows
+        )
+    else:
+        k1 = _get_dense_gu_splitk_s1_kernel(spec.bits, spec.is_half, int(codebook), split_k, u_step)
+
     (partials,) = k1(
         inputs=[
             mx.contiguous(xh_gate),
@@ -2266,7 +2436,7 @@ def exl3_dense_gate_up_swiglu_prehad(
             mx.contiguous(trellis_up).view(mx.uint32),
         ],
         template=[("T", xh_gate.dtype)],
-        grid=(n_blocks * 256, split_k, rows * 2),
+        grid=(n_blocks * 256, split_k, z_grid),
         threadgroup=(256, 1, 1),
         output_shapes=[(rows * 2, split_k, out_features)],
         output_dtypes=[mx.float32],

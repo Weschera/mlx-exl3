@@ -6,7 +6,7 @@ Native Apple Silicon (**MLX + custom fused Metal kernels**) inference runtime an
 
 - **Zero-materialization Metal decode & Multi-Row (`M=2..4`) verification:** Custom fused Metal kernels decode EXL3 trellis tiles on the fly using pure 32-bit funnel-shift extraction, factored SWAR `mul1` decoding (`0x3C00` raw `half2` + native `float2` FMA), automatic Split-K for narrow-N / deep-K projections, **Multi-Row `M=2..4` GEMV** (decoding each weight tile once across all `M` tokens for speculative verification at `0.98×–1.66×` the cost of `M=1`), and fused post-Hadamard (`H_128`) + `svh` + bias epilogues.
 - **Lossless Speculative Decoding & Native GLM-5.3-Flash MTP:**
-  - **Native `layers.45` MTP head** (`--speculative mtp` / `auto`): auto-detected from checkpoint safetensors keys, supporting both EXL3 dense and EXL3 MoE weights inside the MTP layer.
+  - **Native `layers.45` MTP head** (`--speculative mtp` / `auto`, plus optional `--mtp-path` sidecar `.safetensors` for checkpoints that stripped `layers.45`): auto-detected from safetensors keys, supporting both EXL3 dense and 288-expert EXL3 MoE weights inside MTP (`2.5 ms/tok` MTP step, **`80.7%`** live acceptance → **`26.5 tok/s`** on GLM-5.3-Flash!).
   - **Zero-RAM N-gram prompt-lookup drafter** (`--speculative ngram` / `auto`): works out-of-the-box on any EXL3 checkpoint (including checkpoints with stripped MTP heads), achieving `1.54×` lossless speedup (`126.2 → 193.8 tok/s`, `85.4%` draft acceptance, bit-exact greedy match) on code-editing workloads.
   - **External draft models** (`--draft-model`) + exact **O(1) KDA & KPool-DSA cache rollback** and exact greedy / rejection-sampling verification.
 - **Zero-page-cache `F_NOCACHE` streaming loader:** On macOS, checkpoints ≥ 16 GB stream directly from `.safetensors` via `F_NOCACHE` `os.pread` into block-major `[N_blocks, K_tiles, 8, packed_u16]` buffers (`~3.8 GB/s`, `1.0×` RAM footprint, zero macOS file-cache duplication).
@@ -21,10 +21,10 @@ Native Apple Silicon (**MLX + custom fused Metal kernels**) inference runtime an
 ## Benchmarks (Apple M4 Max, 128 GB, `iogpu.wired_limit_mb=122880`)
 
 - **`Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw` (320B MoE / 18B active, `96.73 GB`, `36,547` EXL3 layers):**
-  - **`23.60 tok/s`** decode (up from `11.4 tok/s` baseline -> **2.07× faster**; `48.2s` cold load, `12.1s` Metal warmup)
-  - **`41.4–53.0 tok/s`** short prompt (32 tok) / **`66.7–67.6 tok/s`** longer prompt (214–322 tok, **6.76×** vs `10.0 tok/s` baseline)
-  - **`103.56 GB`** peak RAM (down from `107.76 GB`)
-  - **Multi-Row Speculative Verify Scaling (live 96.73 GB model):** `M=2` **`1.37×`** (`30.9–34.5` max tok/s), `M=3` **`1.69×`** (`37.4–41.7` max tok/s), `M=4` **`2.07×`** (`40.8–45.6` max tok/s) — ready for native `layers.45` MTP checkpoints & high-confidence code-edit n-gram matches!
+  - **Native `layers.45` EXL3 MTP (`--speculative mtp --mtp-path ...`, `1.80 GB` sidecar):** **`26.24–26.47 tok/s`** decode (**`2.32×`** vs `11.4 tok/s` baseline; **`78.7–80.7%`** draft acceptance, `2.52 ms` MTP step, `105.61 GB` peak RAM)
+  - **Standard `M=1` decode:** **`23.75 tok/s`** decode (**`2.08×`** vs `11.4 tok/s` baseline; `48.2s` cold load, `12.1s` Metal warmup, `103.56 GB` peak RAM)
+  - **Prompt prefill:** **`49.2–53.0 tok/s`** short prompt (32–34 tok) / **`66.7–67.6 tok/s`** longer prompt (214–322 tok, **6.76×** vs `10.0 tok/s` baseline)
+  - **Multi-Row Speculative Verify Scaling (live 96.73 GB model):** `M=2` **`1.37×`**, `M=3` **`1.69×`**, `M=4` **`2.07×`** (and Multi-Row fused `42×` Shared Expert `gate+up`: `M=2` **`0.96×`**, `M=3` **`0.97×`** of `M=1`!)
 - **`turboderp/Llama-3.2-1B-Instruct-exl3` (`4.0bpw`, `1.13 GB`):**
   - **`~260–271 tok/s`** short decode, **`636 tok/s`** prompt, `1.80 GB` peak RAM
   - **Code-editing speculative decode (`--speculative ngram --draft-tokens 3`):** `126.2 tok/s` (`M=1`) → **`193.8 tok/s`** (**1.54× faster**, `85.4%` acceptance, 100% exact greedy token match)
@@ -57,7 +57,10 @@ On a 128 GB Mac Studio, make sure your Metal wired memory limit is raised (e.g.,
 uv run mlx-exl3 serve Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw --host 127.0.0.1 --port 8000
 
 # With lossless speculative decoding (auto uses native layers.45 MTP if present, else zero-RAM N-gram)
-uv run mlx-exl3 serve Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw --speculative auto --draft-tokens 3
+uv run mlx-exl3 serve Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw --speculative auto
+
+# Or bolt on a standalone layers.45 EXL3 MTP sidecar file (e.g., extracted from an MTP-enabled GLM-5.3-Flash EXL3 repo)
+uv run mlx-exl3 serve Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw --mtp-path ~/.cache/mlx-exl3/glm53_mtp_layer45_exl3.safetensors --speculative mtp
 ```
 
 Point Hermes Agent or any OpenAI SDK at `http://127.0.0.1:8000/v1`.

@@ -217,18 +217,33 @@ def _load_scale_vec(entry: dict[str, mx.array], unpacked_key: str, packed_key: s
     raise KeyError(f"EXL3 layer missing both '{unpacked_key}' and '{packed_key}'")
 
 
+def _resolve_mtp_files(mtp_path: str | Path | None) -> list[Path]:
+    if mtp_path is None:
+        return []
+    p = Path(mtp_path).expanduser()
+    if p.is_file():
+        return [p]
+    if p.is_dir():
+        return _safetensors_files(p)
+    raise FileNotFoundError(f"MTP weights path not found: {p}")
+
+
 def _collect_weights(
     model_path: Path,
     skip_prefixes: tuple[str, ...] = (),
     key_normalizer: Any = None,
+    extra_mtp_files: list[Path] | tuple[Path, ...] = (),
+    mtp_key_filter: Any = None,
 ) -> tuple[dict[str, dict[str, mx.array]], dict[str, mx.array]]:
     """Read all safetensors shards, separating EXL3 layer bundles from standard weights."""
     exl3_bundles: dict[str, dict[str, mx.array]] = {}
     regular_weights: dict[str, mx.array] = {}
 
-    for sf_path in _safetensors_files(model_path):
+    def _ingest_shard(sf_path: Path, key_filter: Any = None) -> None:
         shard = mx.load(str(sf_path))
         for key, tensor in shard.items():
+            if key_filter is not None and not key_filter(key):
+                continue
             if skip_prefixes and key.startswith(skip_prefixes):
                 continue
             mapped_key = key_normalizer(key) if key_normalizer is not None else key
@@ -240,6 +255,11 @@ def _collect_weights(
                 exl3_bundles.setdefault(prefix, {})[sub] = tensor
             else:
                 regular_weights[mapped_key] = tensor
+
+    for sf_path in _safetensors_files(model_path):
+        _ingest_shard(sf_path)
+    for sf_path in extra_mtp_files:
+        _ingest_shard(sf_path, key_filter=mtp_key_filter)
 
     # Move bias tensors belonging to EXL3 layers into their bundle
     for prefix in list(exl3_bundles.keys()):
@@ -455,12 +475,17 @@ class _NoCacheSafetensorsReader:
     compression/swapping and 3-minute stalls on first GPU forward pass).
     """
 
-    def __init__(self, paths: list[Path]):
+    def __init__(
+        self,
+        paths: list[Path],
+        extra_filtered: list[tuple[Path, Any]] | tuple[tuple[Path, Any], ...] = (),
+    ):
         self._fds: list[int] = []
         # key -> (fd_idx, dtype_str, shape, abs_offset, nbytes)
         self.index: dict[str, tuple[int, str, tuple[int, ...], int, int]] = {}
         f_nocache = getattr(fcntl, "F_NOCACHE", 48) if (fcntl is not None and sys.platform == "darwin") else None
-        for fd_idx, path in enumerate(paths):
+        all_entries: list[tuple[Path, Any]] = [(p, None) for p in paths] + list(extra_filtered)
+        for fd_idx, (path, key_filter) in enumerate(all_entries):
             fd = os.open(str(path), os.O_RDONLY)
             if f_nocache is not None:
                 try:
@@ -473,6 +498,8 @@ class _NoCacheSafetensorsReader:
             data_start = 8 + hdr_len
             for key, meta in hdr.items():
                 if key == "__metadata__":
+                    continue
+                if key_filter is not None and not key_filter(key):
                     continue
                 s_off, e_off = meta["data_offsets"]
                 self.index[key] = (
@@ -533,6 +560,8 @@ def _load_streaming_nocache(
     skip_prefixes: tuple[str, ...] = (),
     gemv_threshold: int = 8,
     prefill_chunk_n: int = 4096,
+    extra_mtp_files: list[Path] | tuple[Path, ...] = (),
+    mtp_key_filter: Any = None,
 ) -> tuple[int, dict[str, mx.array]]:
     """Stream-load & pack EXL3 weights directly via F_NOCACHE pread with 1.0x RAM footprint."""
     leaf_map: dict[str, nn.Module] = dict(tree_flatten(model.leaf_modules(), is_leaf=nn.Module.is_module))
@@ -540,7 +569,8 @@ def _load_streaming_nocache(
     replacements: list[tuple[str, nn.Module]] = []
     regular_weights: dict[str, mx.array] = {}
 
-    with _NoCacheSafetensorsReader(_safetensors_files(model_path)) as reader:
+    extra_filtered = [(p, mtp_key_filter) for p in extra_mtp_files]
+    with _NoCacheSafetensorsReader(_safetensors_files(model_path), extra_filtered=extra_filtered) as reader:
         exl3_key_bundles: dict[str, dict[str, str]] = {}
         regular_keys: dict[str, str] = {}
         for orig_key in reader.index:
@@ -730,6 +760,7 @@ def load_exl3_model(
     gemv_threshold: int = 8,
     prefill_chunk_n: int = 4096,
     use_nocache: bool | None = None,
+    mtp_path: str | Path | None = None,
 ) -> tuple[nn.Module, Any, CheckpointInfo]:
     """Load an EXL3 checkpoint into an MLX model ready for generation or serving."""
     configure_metal_memory(memory_limit_gb=memory_limit_gb)
@@ -742,8 +773,16 @@ def load_exl3_model(
     model_class, model_args_class = _resolve_model_classes(clean_config)
     model_args = model_args_class.from_dict(clean_config)
     model = model_class(model_args)
-    if info.has_mtp and hasattr(model, "enable_mtp"):
+
+    extra_mtp_files = _resolve_mtp_files(mtp_path)
+    mtp_key_filter = None
+    if (info.has_mtp or extra_mtp_files) and hasattr(model, "enable_mtp"):
         model.enable_mtp()
+        if extra_mtp_files:
+            info.has_mtp = True
+            num_layers = int(getattr(model_args, "num_hidden_layers", 0) or 0)
+            marker = f".layers.{num_layers}."
+            mtp_key_filter = lambda k, m=marker: (m in k or k.startswith("mtp."))
 
     # Skip vision tower weights when loading a text-only backbone (saves RAM on multimodal EXL3 repos)
     skip_prefixes = ("model.visual.",) if not hasattr(model, "visual") and not hasattr(getattr(model, "model", None), "visual") else ()
@@ -760,12 +799,16 @@ def load_exl3_model(
             skip_prefixes=skip_prefixes,
             gemv_threshold=gemv_threshold,
             prefill_chunk_n=prefill_chunk_n,
+            extra_mtp_files=extra_mtp_files,
+            mtp_key_filter=mtp_key_filter,
         )
     else:
         exl3_bundles, regular_weights = _collect_weights(
             model_path,
             skip_prefixes=skip_prefixes,
             key_normalizer=getattr(model, "normalize_weight_key", None),
+            extra_mtp_files=extra_mtp_files,
+            mtp_key_filter=mtp_key_filter,
         )
         num_patched = patch_model_with_exl3(
             model,

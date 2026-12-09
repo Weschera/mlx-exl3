@@ -592,6 +592,81 @@ def test_server_with_speculative_mode(tmp_path: Path):
     assert len(body["choices"][0]["message"]["content"]) > 0
 
 
+@pytest.mark.parametrize("rows", [2, 3, 4])
+@pytest.mark.parametrize("bpw,cb", [(2.5, Codebook.MUL1), (5.0, Codebook.MUL1), (4.0, Codebook.MCG)])
+def test_multirow_dense_gate_up_swiglu_prehad_parity(rows: int, bpw: float, cb: Codebook):
+    """Multi-Row M=2..4 fused dense/shared MLP must match M=1 row-by-row output."""
+    from mlx_exl3.kernels import exl3_dense_gate_up_swiglu_prehad, hadamard_128_dual
+
+    rng = np.random.default_rng(777 + rows)
+    in_f, out_f = 256, 256
+    spec = parse_bitrate(bpw)
+    def _bm():
+        raw = mx.array(rng.integers(-32768, 32768, size=(in_f // 16, out_f // 16, spec.packed_u16), dtype=np.int16))
+        k_t, n_t, w_t = raw.shape
+        return mx.contiguous(raw.reshape(k_t, n_t // 8, 8, w_t).transpose(1, 0, 2, 3))
+    tg, tu = _bm(), _bm()
+    suh_g = mx.array((rng.choice([-1.0, 1.0], size=in_f) * 0.08).astype(np.float16))
+    suh_u = mx.array((rng.choice([-1.0, 1.0], size=in_f) * 0.08).astype(np.float16))
+    svh_g = mx.array((rng.choice([-1.0, 1.0], size=out_f) * 0.08).astype(np.float16))
+    svh_u = mx.array((rng.choice([-1.0, 1.0], size=out_f) * 0.08).astype(np.float16))
+    suh_d = mx.array((rng.choice([-1.0, 1.0], size=out_f) * 0.08).astype(np.float16))
+    x = mx.array((rng.standard_normal((rows, in_f)) * 0.25).astype(np.float16))
+
+    xg, xu = hadamard_128_dual(x, suh_g, suh_u)
+    y_multi = exl3_dense_gate_up_swiglu_prehad(xg, xu, tg, svh_g, tu, svh_u, suh_d, codebook=cb, swiglu_limit=10.0)
+    y_ref = mx.concatenate(
+        [
+            exl3_dense_gate_up_swiglu_prehad(
+                xg[r : r + 1], xu[r : r + 1], tg, svh_g, tu, svh_u, suh_d, codebook=cb, swiglu_limit=10.0
+            )
+            for r in range(rows)
+        ],
+        axis=0,
+    )
+    mx.eval(y_multi, y_ref)
+    max_err = float(mx.max(mx.abs(y_multi.astype(mx.float32) - y_ref.astype(mx.float32))).item())
+    assert max_err <= 2e-3, f"Multi-row dense GU M={rows} {bpw}bpw max_err={max_err}"
+
+
+def test_sidecar_mtp_path_loading(tmp_path: Path):
+    """Sidecar `--mtp-path` loads layers.<N> MTP weights onto a base checkpoint that stripped them."""
+    base_dir = tmp_path / "base"
+    mtp_src_dir = tmp_path / "mtp_src"
+    base_dir.mkdir()
+    mtp_src_dir.mkdir()
+
+    _build_synthetic_glm5_mtp_checkpoint(base_dir, include_mtp=False, seed=808)
+    _build_synthetic_glm5_mtp_checkpoint(mtp_src_dir, include_mtp=True, seed=808)
+
+    # Extract only layers.2.* into a standalone sidecar file
+    shard = mx.load(str(mtp_src_dir / "model.safetensors"))
+    sidecar = tmp_path / "mtp_sidecar.safetensors"
+    mx.save_safetensors(str(sidecar), {k: v for k, v in shard.items() if ".layers.2." in k})
+
+    config = json.loads((base_dir / "config.json").read_text())
+    args = Glm5NextModelArgs.from_dict({k: v for k, v in config.items() if k != "quantization_config"})
+    model = Glm5NextModel(args)
+    model.enable_mtp()
+    marker = ".layers.2."
+    n_patched, reg = _load_streaming_nocache(
+        model,
+        base_dir,
+        extra_mtp_files=[sidecar],
+        mtp_key_filter=lambda k: marker in k,
+    )
+    assert n_patched > 0
+    model.load_weights(list(model.sanitize(reg).items()), strict=False)
+    mx.eval(model.parameters())
+    assert model.has_mtp is True
+    assert isinstance(model.mtp.eh_proj, EXL3Linear)
+
+    tok = _DummyTokenizer(eos_token_id=9999)
+    resps = list(stream_generate_speculative(model, tok, [3, 5, 7, 9], max_tokens=8, temp=0.0, mode="mtp", num_draft_tokens=1))
+    assert len(resps) == 8
+    assert resps[-1].total_draft_tokens > 0
+
+
 def test_stochastic_speculative_sampling_runs_cleanly(tmp_path: Path):
     """Rejection sampling (`temp > 0`) runs cleanly for both MTP and N-gram modes."""
     model_dir, config = _build_synthetic_glm5_mtp_checkpoint(tmp_path, include_mtp=True, seed=303)

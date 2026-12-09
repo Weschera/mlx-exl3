@@ -165,6 +165,7 @@ class MtpDrafter:
         self.model = model
         self.mtp_cache = model.make_mtp_cache()
         self._pending_d0_logits: mx.array | None = None
+        self._pending_d0_greedy: int | None = None
         self._pending_h: mx.array | None = None
 
     def init_from_prefill(
@@ -172,13 +173,24 @@ class MtpDrafter:
         prompt_tokens: list[int],
         prefill_hidden: mx.array,
         first_token: int,
+        *,
+        greedy: bool = False,
     ) -> None:
         next_ids = prompt_tokens[1:] + [int(first_token)]
         next_arr = mx.array([next_ids], dtype=mx.int32)
-        logits, mtp_h = self.model.mtp_step(prefill_hidden, next_arr, mtp_cache=self.mtp_cache)
-        self._pending_d0_logits = logits[0, -1, :]
+        logits, mtp_h = self.model.mtp_step(
+            prefill_hidden, next_arr, mtp_cache=self.mtp_cache, last_only=True
+        )
         self._pending_h = mtp_h[:, -1:, :]
-        mx.eval(self._pending_d0_logits, self._pending_h)
+        if greedy:
+            d0_arr = mx.argmax(logits[0, -1, :], axis=-1)
+            mx.eval(d0_arr, self._pending_h)
+            self._pending_d0_greedy = int(d0_arr.item())
+            self._pending_d0_logits = None
+        else:
+            self._pending_d0_logits = logits[0, -1, :]
+            self._pending_d0_greedy = None
+            mx.eval(self._pending_d0_logits, self._pending_h)
 
     def draft(
         self,
@@ -187,15 +199,22 @@ class MtpDrafter:
         top_p: float,
         rng: np.random.Generator,
     ) -> tuple[list[int], list[np.ndarray] | None]:
-        if num_draft_tokens <= 0 or self._pending_d0_logits is None or self._pending_h is None:
+        if num_draft_tokens <= 0 or self._pending_h is None:
             return [], None
 
         draft_tokens: list[int] = []
         draft_probs: list[np.ndarray] | None = [] if temp > 0.0 else None
 
         if temp <= 0.0:
-            d0 = int(mx.argmax(self._pending_d0_logits, axis=-1).item())
+            if self._pending_d0_greedy is not None:
+                d0 = self._pending_d0_greedy
+            elif self._pending_d0_logits is not None:
+                d0 = int(mx.argmax(self._pending_d0_logits, axis=-1).item())
+            else:
+                return [], None
         else:
+            if self._pending_d0_logits is None:
+                return [], None
             p0 = _logits_to_probs_np(self._pending_d0_logits, temp, top_p)
             d0 = _sample_from_probs(p0, rng)
             assert draft_probs is not None
@@ -213,12 +232,13 @@ class MtpDrafter:
         prev_tok = d0
         for _ in range(1, num_draft_tokens):
             logits_k, h = self.model.mtp_step(
-                h, mx.array([[prev_tok]], dtype=mx.int32), mtp_cache=self.mtp_cache
+                h, mx.array([[prev_tok]], dtype=mx.int32), mtp_cache=self.mtp_cache, last_only=True
             )
             l1d = logits_k[0, -1, :]
             if temp <= 0.0:
-                mx.eval(l1d)
-                prev_tok = int(mx.argmax(l1d, axis=-1).item())
+                tok_arr = mx.argmax(l1d, axis=-1)
+                mx.eval(tok_arr, h)
+                prev_tok = int(tok_arr.item())
             else:
                 pk = _logits_to_probs_np(l1d, temp, top_p)
                 prev_tok = _sample_from_probs(pk, rng)
@@ -238,16 +258,25 @@ class MtpDrafter:
         verify_hidden: mx.array,
         accepted_tokens: list[int],
         next_token: int,
+        *,
+        greedy: bool = False,
     ) -> None:
         keep_n = len(accepted_tokens) + 1
         h_keep = verify_hidden[:, :keep_n, :]
         next_ids = [int(t) for t in accepted_tokens] + [int(next_token)]
         logits, mtp_h = self.model.mtp_step(
-            h_keep, mx.array([next_ids], dtype=mx.int32), mtp_cache=self.mtp_cache
+            h_keep, mx.array([next_ids], dtype=mx.int32), mtp_cache=self.mtp_cache, last_only=True
         )
-        self._pending_d0_logits = logits[0, -1, :]
         self._pending_h = mtp_h[:, -1:, :]
-        mx.eval(self._pending_d0_logits, self._pending_h)
+        if greedy:
+            d0_arr = mx.argmax(logits[0, -1, :], axis=-1)
+            mx.eval(d0_arr, self._pending_h)
+            self._pending_d0_greedy = int(d0_arr.item())
+            self._pending_d0_logits = None
+        else:
+            self._pending_d0_logits = logits[0, -1, :]
+            self._pending_d0_greedy = None
+            mx.eval(self._pending_d0_logits, self._pending_h)
 
 
 class DraftModelDrafter:
@@ -455,17 +484,29 @@ def stream_generate_speculative(
     t_pre_start = time.perf_counter()
     prompt_arr = mx.array([prompt_tokens], dtype=mx.int32)
     use_mtp = resolved_mode == "mtp"
+    is_greedy = temp <= 0.0
     if use_mtp:
         logits, prefill_hidden = model.forward_with_hidden(prompt_arr, cache=caches)
         last_logits = logits[0, -1, :]
-        mx.eval(last_logits, prefill_hidden)
+        if is_greedy:
+            first_arr = mx.argmax(last_logits, axis=-1)
+            mx.eval(first_arr, prefill_hidden)
+            first_token = int(first_arr.item())
+        else:
+            mx.eval(last_logits, prefill_hidden)
+            first_token = _sample_single(last_logits, temp, top_p, rng)
     else:
         logits = model(prompt_arr, cache=caches)
         last_logits = logits[0, -1, :]
-        mx.eval(last_logits)
+        if is_greedy:
+            first_arr = mx.argmax(last_logits, axis=-1)
+            mx.eval(first_arr)
+            first_token = int(first_arr.item())
+        else:
+            mx.eval(last_logits)
+            first_token = _sample_single(last_logits, temp, top_p, rng)
         prefill_hidden = None
 
-    first_token = _sample_single(last_logits, temp, top_p, rng)
     t_pre_end = time.perf_counter()
     prompt_len = len(prompt_tokens)
     prompt_tps = prompt_len / max(t_pre_end - t_pre_start, 1e-6)
@@ -482,7 +523,7 @@ def stream_generate_speculative(
     elif resolved_mode == "mtp":
         assert prefill_hidden is not None
         mtp_drafter = MtpDrafter(model)
-        mtp_drafter.init_from_prefill(prompt_tokens, prefill_hidden, first_token)
+        mtp_drafter.init_from_prefill(prompt_tokens, prefill_hidden, first_token, greedy=is_greedy)
     elif resolved_mode == "draft":
         assert draft_model is not None
         ext_drafter = DraftModelDrafter(draft_model)
@@ -567,7 +608,7 @@ def stream_generate_speculative(
             if ngram_drafter is not None:
                 ngram_drafter.append(emitted)
             elif mtp_drafter is not None and h_step is not None:
-                mtp_drafter.on_verified(h_step, [], next_token)
+                mtp_drafter.on_verified(h_step, [], next_token, greedy=is_greedy)
             elif ext_drafter is not None:
                 ext_drafter.on_verified(0, [], next_token)
         else:
@@ -580,20 +621,38 @@ def stream_generate_speculative(
             begin_verify(caches)
             if use_mtp:
                 v_logits, v_hidden = model.forward_with_hidden(verify_arr, cache=caches)
-                mx.eval(v_logits, v_hidden)
             else:
                 v_logits = model(verify_arr, cache=caches)
-                mx.eval(v_logits)
                 v_hidden = None
 
-            accepted, next_token = _verify_draft(
-                v_logits[0],
-                draft_tokens,
-                draft_probs,
-                temp=temp,
-                top_p=top_p,
-                rng=rng,
-            )
+            if is_greedy:
+                v_argmax = mx.argmax(v_logits[0], axis=-1)
+                if v_hidden is not None:
+                    mx.eval(v_argmax, v_hidden)
+                else:
+                    mx.eval(v_argmax)
+                t_ids = v_argmax.tolist()
+                accepted = []
+                next_token = int(t_ids[k])
+                for i in range(k):
+                    if int(t_ids[i]) == draft_tokens[i]:
+                        accepted.append(draft_tokens[i])
+                    else:
+                        next_token = int(t_ids[i])
+                        break
+            else:
+                if v_hidden is not None:
+                    mx.eval(v_logits, v_hidden)
+                else:
+                    mx.eval(v_logits)
+                accepted, next_token = _verify_draft(
+                    v_logits[0],
+                    draft_tokens,
+                    draft_probs,
+                    temp=temp,
+                    top_p=top_p,
+                    rng=rng,
+                )
             accepted_total += len(accepted)
             keep_steps = len(accepted) + 1
             commit_verify(caches, keep_steps=keep_steps, total_steps=k + 1)
@@ -602,7 +661,7 @@ def stream_generate_speculative(
             if ngram_drafter is not None:
                 ngram_drafter.append(emitted)
             elif mtp_drafter is not None and v_hidden is not None:
-                mtp_drafter.on_verified(v_hidden, accepted, next_token)
+                mtp_drafter.on_verified(v_hidden, accepted, next_token, greedy=is_greedy)
             elif ext_drafter is not None:
                 ext_drafter.on_verified(k, accepted, next_token)
 
