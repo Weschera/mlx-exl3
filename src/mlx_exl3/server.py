@@ -15,6 +15,8 @@ from mlx_lm import stream_generate
 from mlx_lm.sample_utils import make_sampler
 from pydantic import BaseModel, Field
 
+from .speculative import resolve_speculative_mode, stream_generate_speculative
+
 
 class ChatMessage(BaseModel):
     role: str
@@ -89,18 +91,49 @@ def create_app(
     *,
     model_id: str = "mlx-exl3",
     generator_fn: Any = None,
+    speculative_mode: str = "none",
+    num_draft_tokens: int = 3,
+    draft_model: Any = None,
 ) -> FastAPI:
     """Create a FastAPI OpenAI-compatible server wrapping an MLX EXL3 model."""
     app = FastAPI(title="mlx-exl3 OpenAI Server", version="0.1.0")
     gpu_lock = asyncio.Lock()
+    resolved_spec = (
+        "none"
+        if generator_fn is not None
+        else resolve_speculative_mode(model, mode=speculative_mode, draft_model=draft_model)
+    )
     gen_fn = generator_fn or stream_generate
     created_ts = int(time.time())
+
+    def _run_stream(prompt: str, max_tokens: int, temperature: float, top_p: float):
+        if resolved_spec != "none" and generator_fn is None:
+            return stream_generate_speculative(
+                model,
+                tokenizer,
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temp=temperature,
+                top_p=top_p,
+                mode=resolved_spec,
+                num_draft_tokens=num_draft_tokens,
+                draft_model=draft_model,
+            )
+        sampler = make_sampler(temp=temperature, top_p=top_p)
+        return gen_fn(
+            model,
+            tokenizer,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            sampler=sampler,
+        )
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "model": model_id,
+            "speculative": resolved_spec,
             "device": mx.device_info().get("device_name", "Apple Silicon"),
         }
 
@@ -124,7 +157,6 @@ def create_app(
             raise HTTPException(status_code=400, detail="messages must not be empty")
 
         prompt = _format_chat_prompt(tokenizer, req.messages)
-        sampler = make_sampler(temp=req.temperature, top_p=req.top_p)
         stops = _normalize_stop(req.stop)
         max_tokens = req.resolved_max_tokens()
         include_usage = bool((req.stream_options or {}).get("include_usage", False))
@@ -139,12 +171,11 @@ def create_app(
                     prompt_tokens = 0
                     gen_tokens = 0
                     first_chunk = True
-                    for resp in gen_fn(
-                        model,
-                        tokenizer,
-                        prompt=prompt,
+                    for resp in _run_stream(
+                        prompt,
                         max_tokens=max_tokens,
-                        sampler=sampler,
+                        temperature=req.temperature,
+                        top_p=req.top_p,
                     ):
                         chunk_text = resp.text
                         prompt_tokens = getattr(resp, "prompt_tokens", prompt_tokens)
@@ -210,12 +241,11 @@ def create_app(
             prompt_tokens = 0
             gen_tokens = 0
             finish_reason = "stop"
-            for resp in gen_fn(
-                model,
-                tokenizer,
-                prompt=prompt,
+            for resp in _run_stream(
+                prompt,
                 max_tokens=max_tokens,
-                sampler=sampler,
+                temperature=req.temperature,
+                top_p=req.top_p,
             ):
                 text_parts.append(resp.text)
                 prompt_tokens = getattr(resp, "prompt_tokens", prompt_tokens)
@@ -255,7 +285,6 @@ def create_app(
 
     @app.post("/v1/completions")
     async def completions(req: CompletionRequest):
-        sampler = make_sampler(temp=req.temperature, top_p=req.top_p)
         stops = _normalize_stop(req.stop)
         completion_id = f"cmpl-{uuid.uuid4().hex[:16]}"
         ts = int(time.time())
@@ -265,12 +294,11 @@ def create_app(
                 async with gpu_lock:
                     accumulated = ""
                     finish_reason = "stop"
-                    for resp in gen_fn(
-                        model,
-                        tokenizer,
-                        prompt=req.prompt,
+                    for resp in _run_stream(
+                        req.prompt,
                         max_tokens=req.max_tokens,
-                        sampler=sampler,
+                        temperature=req.temperature,
+                        top_p=req.top_p,
                     ):
                         chunk_text = resp.text
                         accumulated += chunk_text
@@ -318,12 +346,11 @@ def create_app(
             prompt_tokens = 0
             gen_tokens = 0
             finish_reason = "stop"
-            for resp in gen_fn(
-                model,
-                tokenizer,
-                prompt=req.prompt,
+            for resp in _run_stream(
+                req.prompt,
                 max_tokens=req.max_tokens,
-                sampler=sampler,
+                temperature=req.temperature,
+                top_p=req.top_p,
             ):
                 text_parts.append(resp.text)
                 prompt_tokens = getattr(resp, "prompt_tokens", prompt_tokens)

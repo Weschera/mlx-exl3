@@ -18,6 +18,14 @@ from .loader import (
 )
 from .nn import EXL3Linear, EXL3SwitchLinear
 from .spec import BitrateSpec, Codebook, bitrate_from_trellis_width, parse_bitrate
+from .speculative import (
+    DraftModelDrafter,
+    MtpDrafter,
+    NgramDrafter,
+    SpeculativeResponse,
+    resolve_speculative_mode,
+    stream_generate_speculative,
+)
 
 __version__ = "0.1.0"
 
@@ -26,8 +34,12 @@ __all__ = [
     "BitrateSpec",
     "CheckpointInfo",
     "Codebook",
+    "DraftModelDrafter",
     "EXL3Linear",
     "EXL3SwitchLinear",
+    "MtpDrafter",
+    "NgramDrafter",
+    "SpeculativeResponse",
     "bitrate_from_trellis_width",
     "configure_metal_memory",
     "exl3_gemv",
@@ -41,4 +53,6 @@ __all__ = [
     "load_exl3_model",
     "parse_bitrate",
     "patch_model_with_exl3",
+    "resolve_speculative_mode",
+    "stream_generate_speculative",
 ]

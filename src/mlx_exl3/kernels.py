@@ -1093,6 +1093,186 @@ def _get_gemv_splitk_s2_kernel(split_k: int, has_bias: bool):
     )
 
 
+@lru_cache(maxsize=256)
+def _get_gemv_multirow_post_had_kernel(
+    bits: int,
+    is_half: bool,
+    cb: int,
+    has_bias: bool,
+    m_rows: int,
+    k_par: int,
+    u_step: int,
+):
+    """Multi-row block-major EXL3 GEMV (M=2..4): decodes each weight tile ONCE for all M rows!"""
+    nw = 4 * (2 * bits + 1) if is_half else 8 * bits
+    is_half_str = "true" if is_half else "false"
+    inputs = ["x", "trellis", "svh"]
+    if has_bias:
+        inputs.append("bias")
+
+    bias_code = """
+            v0 += float(bias[col + 0u]);
+            v1 += float(bias[col + 1u]);
+            v2 += float(bias[col + 2u]);
+            v3 += float(bias[col + 3u]);
+    """ if has_bias else ""
+
+    if cb == 2:
+        fma_lines = "\n".join(
+            f"""
+                float2 x01_{r} = float2(load_half2(x + {r}u * in_dim + k_base));
+                float2 x23_{r} = float2(load_half2(x + {r}u * in_dim + k_base + 8u));
+                xsum[{r}] += x01_{r} + x23_{r};
+                acc0[{r}] = fma(w01, x01_{r}, acc0[{r}]);
+                acc0[{r}] = fma(w23, x23_{r}, acc0[{r}]);
+                acc1[{r}] = fma(w45, x01_{r}, acc1[{r}]);
+                acc1[{r}] = fma(w67, x23_{r}, acc1[{r}]);
+            """
+            for r in range(m_rows)
+        )
+        loop_code = f"""
+        float2 xsum[{m_rows}];
+        #pragma unroll
+        for (uint r = 0u; r < {m_rows}u; ++r) xsum[r] = float2(0.0f);
+        for (uint k_tile = k_part; k_tile < k_tiles; k_tile += {u_step}u * K_PAR) {{
+            #pragma unroll
+            for (uint u = 0u; u < {u_step}u; ++u, tile_ptr += tile_stride) {{
+                uint32_t win[8];
+                exl3_extract_w8_dev<BITS, IS_HALF>(tile_ptr, plan, win);
+                float2 w01 = float2(exl3_mul1_raw_2(win[0], win[1]));
+                float2 w23 = float2(exl3_mul1_raw_2(win[2], win[3]));
+                float2 w45 = float2(exl3_mul1_raw_2(win[4], win[5]));
+                float2 w67 = float2(exl3_mul1_raw_2(win[6], win[7]));
+                uint k_base = (k_tile + u * K_PAR) * 16u + r0;
+                {fma_lines}
+            }}
+        }}
+        float a0[{m_rows}], a1[{m_rows}];
+        #pragma unroll
+        for (uint r = 0u; r < {m_rows}u; ++r) {{
+            float xs = xsum[r].x + xsum[r].y;
+            a0[r] = (acc0[r].x + acc0[r].y) * 6.9296875f + xs * (-10.3828125f);
+            a1[r] = (acc1[r].x + acc1[r].y) * 6.9296875f + xs * (-10.3828125f);
+        }}
+        """
+    else:
+        fma_lines = "\n".join(
+            f"""
+                float2 x01_{r} = float2(load_half2(x + {r}u * in_dim + k_base));
+                float2 x23_{r} = float2(load_half2(x + {r}u * in_dim + k_base + 8u));
+                acc0[{r}] = fma(w01, x01_{r}, acc0[{r}]);
+                acc0[{r}] = fma(w23, x23_{r}, acc0[{r}]);
+                acc1[{r}] = fma(w45, x01_{r}, acc1[{r}]);
+                acc1[{r}] = fma(w67, x23_{r}, acc1[{r}]);
+            """
+            for r in range(m_rows)
+        )
+        loop_code = f"""
+        for (uint k_tile = k_part; k_tile < k_tiles; k_tile += {u_step}u * K_PAR) {{
+            #pragma unroll
+            for (uint u = 0u; u < {u_step}u; ++u, tile_ptr += tile_stride) {{
+                uint32_t win[8];
+                exl3_extract_w8_dev<BITS, IS_HALF>(tile_ptr, plan, win);
+                float2 w01 = float2(exl3_decode_2<CB>(win[0], win[1]));
+                float2 w23 = float2(exl3_decode_2<CB>(win[2], win[3]));
+                float2 w45 = float2(exl3_decode_2<CB>(win[4], win[5]));
+                float2 w67 = float2(exl3_decode_2<CB>(win[6], win[7]));
+                uint k_base = (k_tile + u * K_PAR) * 16u + r0;
+                {fma_lines}
+            }}
+        }}
+        float a0[{m_rows}], a1[{m_rows}];
+        #pragma unroll
+        for (uint r = 0u; r < {m_rows}u; ++r) {{
+            a0[r] = acc0[r].x + acc0[r].y;
+            a1[r] = acc1[r].x + acc1[r].y;
+        }}
+        """
+
+    source = f"""
+        constexpr int BITS = {bits};
+        constexpr bool IS_HALF = {is_half_str};
+        constexpr int CB = {cb};
+        constexpr uint NW = {nw}u;
+        constexpr uint K_PAR = {k_par}u;
+        constexpr uint M_ROWS = {m_rows}u;
+
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u;
+        uint warp = tid >> 5;
+        uint sub_n = warp & 7u;
+        uint k_part = warp >> 3;
+        uint n_block = threadgroup_position_in_grid.x;
+
+        uint n_blocks = uint(trellis_shape[0]);
+        uint k_tiles = uint(trellis_shape[1]);
+        uint in_dim = k_tiles * 16u;
+        uint out_dim = n_blocks * 128u;
+        uint tile_stride = K_PAR * 8u * NW;
+        const device uint32_t* tile_ptr = trellis + ((n_block * k_tiles + k_part) * 8u + sub_n) * NW;
+
+        Exl3LanePlan plan = make_lane_plan<BITS, IS_HALF>(lane);
+        uint r0 = (lane & 3u) * 2u;
+        uint c0 = lane >> 2;
+        uint c1 = c0 + 8u;
+
+        threadgroup float s_out[M_ROWS][K_PAR][128];
+        float2 acc0[M_ROWS], acc1[M_ROWS];
+        #pragma unroll
+        for (uint r = 0u; r < M_ROWS; ++r) {{
+            acc0[r] = float2(0.0f);
+            acc1[r] = float2(0.0f);
+        }}
+
+        {loop_code}
+
+        #pragma unroll
+        for (uint r = 0u; r < M_ROWS; ++r) {{
+            a0[r] += simd_shuffle_xor(a0[r], 1);
+            a0[r] += simd_shuffle_xor(a0[r], 2);
+            a1[r] += simd_shuffle_xor(a1[r], 1);
+            a1[r] += simd_shuffle_xor(a1[r], 2);
+            if ((lane & 3u) == 0u) {{
+                s_out[r][k_part][sub_n * 16u + c0] = a0[r];
+                s_out[r][k_part][sub_n * 16u + c1] = a1[r];
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // First M_ROWS warps execute post-Hadamard + svh + bias in PARALLEL (1 warp per row!)
+        if (warp < M_ROWS) {{
+            uint r = warp;
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            #pragma unroll
+            for (uint kp = 0u; kp < K_PAR; ++kp) {{
+                v0 += s_out[r][kp][lane * 4u + 0u];
+                v1 += s_out[r][kp][lane * 4u + 1u];
+                v2 += s_out[r][kp][lane * 4u + 2u];
+                v3 += s_out[r][kp][lane * 4u + 3u];
+            }}
+            fwht_128_simd(v0, v1, v2, v3, lane);
+            uint col = n_block * 128u + lane * 4u;
+            v0 *= float(svh[col + 0u]);
+            v1 *= float(svh[col + 1u]);
+            v2 *= float(svh[col + 2u]);
+            v3 *= float(svh[col + 3u]);
+            {bias_code}
+            uint ob = r * out_dim + col;
+            out[ob + 0u] = T(v0);
+            out[ob + 1u] = T(v1);
+            out[ob + 2u] = T(v2);
+            out[ob + 3u] = T(v3);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"exl3_gemv_mr_b{bits}_h{int(is_half)}_cb{cb}_bi{int(has_bias)}_m{m_rows}_kp{k_par}_u{u_step}",
+        input_names=inputs,
+        output_names=["out"],
+        header=_EXL3_METAL_HEADER,
+        source=source,
+    )
+
+
 def exl3_gemv_post_had(
     x_h: mx.array,
     trellis: mx.array,
@@ -1103,7 +1283,7 @@ def exl3_gemv_post_had(
     *,
     block_major: bool = False,
 ) -> mx.array:
-    """Fused (x_h @ W_hat) @ H128 * svh + bias in Metal (auto Split-K for narrow-N, deep-K)."""
+    """Fused (x_h @ W_hat) @ H128 * svh + bias in Metal (auto Multi-Row M=2..4 & Split-K)."""
     orig_shape = x_h.shape
     if block_major:
         n_blocks, k_tiles, _, packed_u16 = trellis.shape
@@ -1128,8 +1308,29 @@ def exl3_gemv_post_had(
 
     trellis_u32 = mx.contiguous(trellis).view(mx.uint32)
 
+    # Multi-row GEMV (M=2..4): decodes each EXL3 weight ONCE in registers across all M rows (~2.5x faster!)
+    if block_major and 2 <= rows <= 4:
+        k_par = 2 if (n_blocks <= 32 and k_tiles >= 16 and k_tiles % 2 == 0) else 1
+        u_step = 2 if k_tiles % (2 * k_par) == 0 else 1
+        tg_threads = 256 * k_par
+        mr_inputs = [x2d, trellis_u32, mx.contiguous(svh)]
+        if bias is not None:
+            mr_inputs.append(mx.contiguous(bias))
+        mr_kernel = _get_gemv_multirow_post_had_kernel(
+            spec.bits, spec.is_half, int(codebook), bias is not None, rows, k_par, u_step
+        )
+        (out,) = mr_kernel(
+            inputs=mr_inputs,
+            template=[("T", dtype)],
+            grid=(n_blocks * tg_threads, 1, 1),
+            threadgroup=(tg_threads, 1, 1),
+            output_shapes=[(rows, out_features)],
+            output_dtypes=[dtype],
+        )
+        return out.reshape(*orig_shape[:-1], out_features)
+
     # Split-K saturates all 40+ GPU cores on narrow-N, deep-K projections (e.g. o_proj 8192/16384->4096)
-    if block_major and rows <= 2 and n_blocks <= 32 and k_tiles >= 256:
+    if block_major and rows == 1 and n_blocks <= 32 and k_tiles >= 256:
         split_k = 8 if (k_tiles >= 512 and k_tiles % 8 == 0) else (4 if k_tiles % 4 == 0 else 0)
         if split_k > 0:
             k_per = k_tiles // split_k

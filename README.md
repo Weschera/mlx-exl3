@@ -4,13 +4,17 @@ Native Apple Silicon (**MLX + custom fused Metal kernels**) inference runtime an
 
 ## Highlights
 
-- **Zero-materialization Metal decode:** Custom fused Metal kernels decode EXL3 trellis tiles on the fly using pure 32-bit funnel-shift extraction, factored SWAR `mul1` decoding (`0x3C00` raw `half2` + native `float2` FMA), automatic Split-K for narrow-N / deep-K projections, and fused post-Hadamard (`H_128`) + `svh` + bias epilogues.
+- **Zero-materialization Metal decode & Multi-Row (`M=2..4`) verification:** Custom fused Metal kernels decode EXL3 trellis tiles on the fly using pure 32-bit funnel-shift extraction, factored SWAR `mul1` decoding (`0x3C00` raw `half2` + native `float2` FMA), automatic Split-K for narrow-N / deep-K projections, **Multi-Row `M=2..4` GEMV** (decoding each weight tile once across all `M` tokens for speculative verification at `0.98×–1.66×` the cost of `M=1`), and fused post-Hadamard (`H_128`) + `svh` + bias epilogues.
+- **Lossless Speculative Decoding & Native GLM-5.3-Flash MTP:**
+  - **Native `layers.45` MTP head** (`--speculative mtp` / `auto`): auto-detected from checkpoint safetensors keys, supporting both EXL3 dense and EXL3 MoE weights inside the MTP layer.
+  - **Zero-RAM N-gram prompt-lookup drafter** (`--speculative ngram` / `auto`): works out-of-the-box on any EXL3 checkpoint (including checkpoints with stripped MTP heads), achieving `1.54×` lossless speedup (`126.2 → 193.8 tok/s`, `85.4%` draft acceptance, bit-exact greedy match) on code-editing workloads.
+  - **External draft models** (`--draft-model`) + exact **O(1) KDA & KPool-DSA cache rollback** and exact greedy / rejection-sampling verification.
 - **Zero-page-cache `F_NOCACHE` streaming loader:** On macOS, checkpoints ≥ 16 GB stream directly from `.safetensors` via `F_NOCACHE` `os.pread` into block-major `[N_blocks, K_tiles, 8, packed_u16]` buffers (`~3.8 GB/s`, `1.0×` RAM footprint, zero macOS file-cache duplication).
 - **Full EXL3 format parity:** Supports all 3 procedural codebooks (`3inst`, `mcg`, `mul1`), all integer bitrates (`1–8 bpw`), and half-integer bitrates (`1.5`, `2.5`, `3.5 bpw`).
 - **Fused MoE & Dense SwiGLU pipelines:**
   - 3-kernel fused MoE (`hadamard_128_dual_broadcast_indexed` + register-halved `exl3_moe_gate_up_swiglu_prehad` + `exl3_moe_gemv_post_had`).
   - Split-K parallel dense MLP (`hadamard_128_dual` + `exl3_dense_gate_up_swiglu_prehad` running `gate` and `up` concurrently across all GPU cores).
-- **Built-in `glm5_next` (`GLM-5.3-Flash`) architecture:** Supports `Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw` with cross-layer fused `mhc_apply + next mhc_proj` + 16-lane SIMD Sinkhorn-Knopp + RMSNorm, single-pass register-resident Metal KDA linear attention, absorbed KPool-DSA NoPE MLA, and 288-expert MoE + shared expert alongside all `mlx-lm` architectures.
+- **Built-in `glm5_next` (`GLM-5.3-Flash`) architecture:** Supports `Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw` with cross-layer fused `mhc_apply + next mhc_proj` + 16-lane SIMD Sinkhorn-Knopp + RMSNorm + fused KDA `qkv_proj` pre-Hadamard, **mega-fused Metal KDA** (`conv1d+silu + forget_gate + sigmoid(beta) + L2-norm + KDA state recurrence + o_norm + o_proj pre-Hadamard` in a single Metal dispatch per layer with optional per-step rollback states), absorbed KPool-DSA NoPE MLA (`s <= 8`), and 288-expert MoE + shared expert alongside all `mlx-lm` architectures.
 - **OpenAI-compatible server:** Ready for **Hermes Agent**, OpenAI SDKs, and local UIs (`/v1/models`, `/v1/chat/completions` & `/v1/completions` with full SSE streaming, `max_completion_tokens`, `stream_options.include_usage`, and automatic startup Metal warmup).
 - **macOS memory guardrails:** Automatically caps MLX memory/cache limits relative to your Mac's `max_recommended_working_set_size` (override via `MLX_EXL3_MEM_LIMIT_GB` or `--mem-limit-gb`).
 
@@ -21,13 +25,15 @@ Native Apple Silicon (**MLX + custom fused Metal kernels**) inference runtime an
   - **`33.9 tok/s`** short prompt (34 tok) / **`67.6 tok/s`** longer prompt (322 tok, **6.76×** vs `10.0 tok/s` baseline)
   - **`103.62 GB`** peak RAM (down from `107.76 GB`)
 - **`turboderp/Llama-3.2-1B-Instruct-exl3` (`4.0bpw`, `1.13 GB`):**
-  - **`~260–271 tok/s`** decode, **`636 tok/s`** prompt, `1.80 GB` peak RAM
-- **Custom Metal microbenchmarks (`M=1`, Apple M4 Max):**
+  - **`~260–271 tok/s`** short decode, **`636 tok/s`** prompt, `1.80 GB` peak RAM
+  - **Code-editing speculative decode (`--speculative ngram --draft-tokens 3`):** `126.2 tok/s` (`M=1`) → **`193.8 tok/s`** (**1.54× faster**, `85.4%` acceptance, 100% exact greedy token match)
+- **Custom Metal microbenchmarks (Apple M4 Max):**
   - Fused MoE `gate+up+SwiGLU+pre-Hadamard` (`2.5 bpw mul1`): **~175–178 GB/s**
   - Split-K `o_proj` (`5 bpw mul1`, `8192/16384→4096`): **~282–290 GB/s** (`+23%` to `+38%`)
-  - `lm_head` (`6 bpw mul1`, `4096×154880`): **~363–372 GB/s**
-  - 90× fused mHC + RMSNorm (`hc_mult=4`): `31.83 ms` → **`4.40 ms/tok`** (**7.2× faster**, `360 → 180` dispatches)
-  - 34× KDA linear attention (`128×128` state): `5.16 ms` → **`1.74 ms/tok`** (**3.0× faster**)
+  - `lm_head` (`6 bpw mul1`, `4096×154880`): **~363–372 GB/s** (`M=1: 1.41 ms` vs **Multi-Row `M=4: 1.74 ms`**, only `1.24×` for 4 tokens!)
+  - Multi-Row EXL3 GEMV (`M=4` vs `M=1` on GLM-5.3-Flash shapes): `Dense 2.5bpw 4096×12288` **`0.98×`**, `lm_head 6bpw` **`1.24×`**, `KDA qkv_proj 5bpw` **`1.65×`**, `KDA o_proj 5bpw` **`1.66×`** (**2.3–2.6× faster** than un-batched `M=4`)
+  - 90× fused mHC + RMSNorm + pre-Hadamard (`hc_mult=4`): `31.83 ms` → **`4.40 ms/tok`** (**7.2× faster**, eliminates 34 KDA `qkv_proj` pre-Hadamard dispatches)
+  - 34× Mega-fused KDA (`conv1d+silu + forget_gate + beta + recurrence + o_norm + o_proj preHad`): `4.35 ms` → **`1.71–2.86 ms/tok`** (eliminates **374 dispatches/tok**; `M=4` with rollback snapshots: **`5.30 ms`**, `1.85×` for 4 tokens)
 
 ## Installation
 
@@ -46,7 +52,11 @@ uv run mlx-exl3 generate turboderp/Llama-3.2-1B-Instruct-exl3 --revision 4.0bpw 
 ### 2. Inspect or serve `Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw` (~95.2 GB text weights)
 On a 128 GB Mac Studio, make sure your Metal wired memory limit is raised (e.g., `sudo sysctl iogpu.wired_limit_mb=122880` for 120 GB), then:
 ```bash
+# Standard M=1 server
 uv run mlx-exl3 serve Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw --host 127.0.0.1 --port 8000
+
+# With lossless speculative decoding (auto uses native layers.45 MTP if present, else zero-RAM N-gram)
+uv run mlx-exl3 serve Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw --speculative auto --draft-tokens 3
 ```
 
 Point Hermes Agent or any OpenAI SDK at `http://127.0.0.1:8000/v1`.

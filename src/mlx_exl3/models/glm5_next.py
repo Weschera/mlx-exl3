@@ -42,11 +42,81 @@ from ..nn import EXL3Linear, EXL3SwitchLinear
 
 
 class Glm5LayerCache(ArraysCache):
-    """mlx-lm compatible cache storing per-layer KDA or KPool-DSA state plus offset."""
+    """mlx-lm compatible cache storing per-layer KDA or KPool-DSA state plus offset.
+
+    Supports O(1) exact rollback for speculative / MTP multi-token verification via
+    `begin_speculative_verify()` and `commit_speculative_step(keep_steps, total_steps)`.
+    """
 
     def __init__(self, size: int):
         super().__init__(size)
+        self._size: int = size
         self.offset: int = 0
+        self.record_steps: bool = False
+        self._spec_prev_offset: int = 0
+        self._spec_prev_conv: mx.array | None = None
+        self._spec_prev_state: mx.array | None = None
+        self._step_conv_states: mx.array | None = None
+        self._step_kda_states: mx.array | None = None
+        self._spec_prev_k_groups: mx.array | None = None
+        self._spec_prev_tail: mx.array | None = None
+        self._last_kg_new: mx.array | None = None
+        self._last_indexer: Any = None
+
+    def begin_speculative_verify(self) -> None:
+        """Snapshot pre-verify metadata so rejected speculative tokens can be rolled back."""
+        self.record_steps = True
+        self._spec_prev_offset = self.offset
+        if self._size == 2:
+            self._spec_prev_conv = self[0]
+            self._spec_prev_state = self[1]
+            self._step_conv_states = None
+            self._step_kda_states = None
+        elif self._size == 3:
+            self._spec_prev_k_groups = self[1]
+            self._spec_prev_tail = self[2]
+            self._last_kg_new = None
+            self._last_indexer = None
+
+    def commit_speculative_step(self, keep_steps: int, total_steps: int) -> None:
+        """Keep the first `keep_steps` of the last `total_steps` verified tokens."""
+        self.record_steps = False
+        if keep_steps < total_steps:
+            self.offset = self._spec_prev_offset + keep_steps
+            if self._size == 2:
+                if keep_steps == 0:
+                    self[0] = self._spec_prev_conv
+                    self[1] = self._spec_prev_state
+                elif self._step_conv_states is not None and self._step_kda_states is not None:
+                    self[0] = self._step_conv_states[keep_steps - 1]
+                    self[1] = self._step_kda_states[keep_steps - 1]
+                else:
+                    raise RuntimeError("KDA speculative rollback requested without recorded step states")
+            elif self._size == 3:
+                if self[0] is not None:
+                    self[0] = self[0][:, : self.offset, :] if self.offset > 0 else None
+                if self._last_indexer is not None and self._last_kg_new is not None:
+                    if keep_steps == 0:
+                        self[1] = self._spec_prev_k_groups
+                        self[2] = self._spec_prev_tail
+                    else:
+                        k_groups, new_tail = self._last_indexer.update_kpool(
+                            self._last_kg_new[:, :keep_steps, :],
+                            self._spec_prev_k_groups,
+                            self._spec_prev_tail,
+                        )
+                        self[1] = k_groups
+                        self[2] = new_tail
+
+        # Release temporary speculative snapshots immediately
+        self._spec_prev_conv = None
+        self._spec_prev_state = None
+        self._step_conv_states = None
+        self._step_kda_states = None
+        self._spec_prev_k_groups = None
+        self._spec_prev_tail = None
+        self._last_kg_new = None
+        self._last_indexer = None
 
 
 @dataclass
@@ -103,6 +173,7 @@ class Glm5NextModelArgs:
     n_group: int = 1
     topk_group: int = 1
     swiglu_limit: float = 10.0
+    num_nextn_predict_layers: int = 0
 
     @classmethod
     def from_dict(cls, params: dict[str, Any]) -> Glm5NextModelArgs:
@@ -168,6 +239,7 @@ class Glm5NextModelArgs:
             n_group=int(text.get("n_group", 1)),
             topk_group=int(text.get("topk_group", 1)),
             swiglu_limit=float(text.get("swiglu_limit", 10.0)),
+            num_nextn_predict_layers=int(text.get("num_nextn_predict_layers", 0)),
         )
 
 
@@ -607,7 +679,8 @@ class Glm5NextLinearAttention(nn.Module):
                 and (b * s) <= self.o_proj.gemv_threshold
             )
             suh_o = self.o_proj["suh"] if fuse_o_prehad else None
-            out, new_conv_state, new_state = kda_mega_fused_metal(
+            record_steps = bool(cache is not None and getattr(cache, "record_steps", False) and s > 1)
+            kda_res = kda_mega_fused_metal(
                 mixed_qkv,
                 conv_state,
                 w,
@@ -624,7 +697,14 @@ class Glm5NextLinearAttention(nn.Module):
                 gate_lower_bound=self.gate_lower_bound,
                 rms_norm_eps=self.o_norm.eps,
                 suh_o=suh_o,
+                save_step_states=record_steps,
             )
+            if record_steps:
+                out, new_conv_state, new_state, step_conv, step_kda = kda_res
+                cache._step_conv_states = step_conv
+                cache._step_kda_states = step_kda
+            else:
+                out, new_conv_state, new_state = kda_res
             if cache is not None:
                 cache[0] = new_conv_state
                 cache[1] = new_state
@@ -686,6 +766,32 @@ class Glm5NextIndexer(nn.Module):
         self.index_kpool_compress_ape = mx.zeros((self.index_kpool, self.head_dim), dtype=mx.float16)
         self.index_kpool_compress_gate = mx.zeros((self.head_dim, args.hidden_size), dtype=mx.float16)
 
+    def update_kpool(
+        self,
+        kg_new: mx.array,
+        prev_k_groups: mx.array | None,
+        prev_tail: mx.array | None,
+    ) -> tuple[mx.array | None, mx.array | None]:
+        """Append new key/gate pairs to KPool compressed groups and tail buffer."""
+        b = kg_new.shape[0]
+        g = self.index_kpool
+        kg = mx.concatenate([prev_tail, kg_new], axis=1) if prev_tail is not None else kg_new
+
+        n_complete = kg.shape[1] // g
+        rem = kg.shape[1] % g
+        new_tail = kg[:, n_complete * g :, :] if rem > 0 else None
+
+        if n_complete > 0:
+            groups = kg[:, : n_complete * g, :].reshape(b, n_complete, g, 2 * self.head_dim)
+            g_keys = groups[..., : self.head_dim]
+            g_gates = groups[..., self.head_dim :].astype(mx.float32)
+            w = mx.softmax(g_gates + self.index_kpool_compress_ape.astype(mx.float32), axis=2)
+            k_comp = mx.sum(w.astype(g_keys.dtype) * g_keys, axis=2)  # (B, n_complete, D_idx)
+            k_groups = mx.concatenate([prev_k_groups, k_comp], axis=1) if prev_k_groups is not None else k_comp
+        else:
+            k_groups = prev_k_groups
+        return k_groups, new_tail
+
     def __call__(
         self,
         hidden_states: mx.array,
@@ -700,29 +806,16 @@ class Glm5NextIndexer(nn.Module):
 
         ik = self.k_norm(self.wk(hidden_states))                                      # (B, S, D_idx)
         ig = hidden_states @ self.index_kpool_compress_gate.astype(hidden_states.dtype).T  # (B, S, D_idx)
-        kg = mx.concatenate([ik, ig], axis=-1)                                        # (B, S, 2*D_idx)
+        kg_new = mx.concatenate([ik, ig], axis=-1)                                    # (B, S, 2*D_idx)
 
-        if cache is not None and cache[2] is not None:
-            kg = mx.concatenate([cache[2], kg], axis=1)
-
-        n_complete = kg.shape[1] // g
-        rem = kg.shape[1] % g
-        new_tail = kg[:, n_complete * g :, :] if rem > 0 else None
-
-        if n_complete > 0:
-            groups = kg[:, : n_complete * g, :].reshape(b, n_complete, g, 2 * self.head_dim)
-            g_keys = groups[..., : self.head_dim]
-            g_gates = groups[..., self.head_dim :].astype(mx.float32)
-            w = mx.softmax(g_gates + self.index_kpool_compress_ape.astype(mx.float32), axis=2)
-            k_comp = mx.sum(w.astype(g_keys.dtype) * g_keys, axis=2)  # (B, n_complete, D_idx)
-            if cache is not None and cache[1] is not None:
-                k_groups = mx.concatenate([cache[1], k_comp], axis=1)
-            else:
-                k_groups = k_comp
-        else:
-            k_groups = cache[1] if cache is not None else None
+        prev_k_groups = cache[1] if cache is not None else None
+        prev_tail = cache[2] if cache is not None else None
+        k_groups, new_tail = self.update_kpool(kg_new, prev_k_groups, prev_tail)
 
         if cache is not None:
+            if getattr(cache, "record_steps", False):
+                cache._last_kg_new = kg_new
+                cache._last_indexer = self
             cache[1] = k_groups
             cache[2] = new_tail
 
@@ -793,7 +886,9 @@ class Glm5NextAttention(nn.Module):
             bias=args.attention_bias,
         )
 
-        self.skip_topk = args.indexer_types[layer_idx] == "shared"
+        self.skip_topk = (
+            layer_idx < len(args.indexer_types) and args.indexer_types[layer_idx] == "shared"
+        )
         self.indexer = None if self.skip_topk else Glm5NextIndexer(args)
 
     def _expand_kv(self, k_pass: mx.array) -> tuple[mx.array, mx.array]:
@@ -1124,6 +1219,52 @@ class Glm5NextLanguageModel(nn.Module):
         return self.norm(h)
 
 
+class _Glm5NextMTPSharedHead(nn.Module):
+    """Matches `layers.<N>.shared_head.norm` inside native GLM-5.3-Flash MTP checkpoints."""
+
+    def __init__(self, args: Glm5NextModelArgs):
+        super().__init__()
+        self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+
+
+class Glm5NextMTPLayer(nn.Module):
+    """Native GLM-5.3-Flash Multi-Token Prediction (MTP) decoder block (`layers.45`).
+
+    Single residual stream (no mHC): fuses `enorm(embed(next_token))` + `hnorm(hidden)`
+    via `eh_proj`, applies KPool-DSA NoPE MLA + sparse MoE, and outputs normalized hidden
+    states projected through the main model's shared `lm_head`.
+    """
+
+    def __init__(self, args: Glm5NextModelArgs):
+        super().__init__()
+        self.enorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self.hnorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self.eh_proj = nn.Linear(2 * args.hidden_size, args.hidden_size, bias=False)
+        self.input_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self.self_attn = Glm5NextAttention(args, layer_idx=args.num_hidden_layers)
+        self.post_attention_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        if args.n_routed_experts > 0:
+            self.mlp = Glm5NextMoE(args)
+        else:
+            self.mlp = Glm5NextMLP(args.hidden_size, args.intermediate_size, swiglu_limit=args.swiglu_limit)
+        self.shared_head = _Glm5NextMTPSharedHead(args)
+
+    def __call__(
+        self,
+        hidden_states: mx.array,
+        next_embeds: mx.array,
+        cache: Glm5LayerCache | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        en = self.enorm(next_embeds)
+        hn = self.hnorm(hidden_states)
+        h = self.eh_proj(mx.concatenate([en, hn], axis=-1))
+        attn_out, _ = self.self_attn(self.input_layernorm(h), cache=cache)
+        h = h + attn_out
+        h = h + self.mlp(self.post_attention_layernorm(h))
+        normed = self.shared_head.norm(h)
+        return h, normed
+
+
 class _Glm5NextContainer(nn.Module):
     """Matches `model.language_model.*` prefix used by multimodal Glm5Next checkpoints."""
 
@@ -1133,7 +1274,7 @@ class _Glm5NextContainer(nn.Module):
 
 
 class Glm5NextModel(nn.Module):
-    """Top-level mlx-lm compatible GLM-5.3-Flash model."""
+    """Top-level mlx-lm compatible GLM-5.3-Flash model with optional native MTP head."""
 
     def __init__(self, args: Glm5NextModelArgs):
         super().__init__()
@@ -1142,10 +1283,20 @@ class Glm5NextModel(nn.Module):
         self.model = _Glm5NextContainer(args)
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
+        self.mtp: Glm5NextMTPLayer | None = None
 
     @property
     def layers(self):
         return self.model.language_model.layers
+
+    @property
+    def has_mtp(self) -> bool:
+        return self.mtp is not None
+
+    def enable_mtp(self) -> None:
+        """Instantiate the native `layers.<N>` MTP module before weight loading/patching."""
+        if self.mtp is None:
+            self.mtp = Glm5NextMTPLayer(self.args)
 
     def make_cache(self) -> list[Glm5LayerCache]:
         caches: list[Glm5LayerCache] = []
@@ -1156,26 +1307,74 @@ class Glm5NextModel(nn.Module):
                 caches.append(Glm5LayerCache(size=3))  # [k_pass_latent, k_groups, tail]
         return caches
 
+    def make_mtp_cache(self) -> Glm5LayerCache:
+        return Glm5LayerCache(size=3)  # [k_pass_latent, k_groups, tail]
+
+    def project_logits(self, hidden_states: mx.array) -> mx.array:
+        if self.args.tie_word_embeddings:
+            return self.model.language_model.embed_tokens.as_linear(hidden_states)
+        return self.lm_head(hidden_states)
+
+    def forward_with_hidden(
+        self,
+        inputs: mx.array,
+        cache: list[Glm5LayerCache] | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Run main backbone and return `(logits, final_normed_hidden)`."""
+        hidden = self.model.language_model(inputs, cache=cache)
+        return self.project_logits(hidden), hidden
+
+    def mtp_step(
+        self,
+        hidden_states: mx.array,
+        next_tokens: mx.array,
+        mtp_cache: Glm5LayerCache | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Run native MTP layer on `(hidden_states, next_tokens)` -> `(logits, normed_hidden)`."""
+        if self.mtp is None:
+            raise RuntimeError("MTP layer is not enabled/loaded on this Glm5NextModel")
+        next_embeds = self.model.language_model.embed_tokens(next_tokens).astype(hidden_states.dtype)
+        _h, normed = self.mtp(hidden_states, next_embeds, cache=mtp_cache)
+        return self.project_logits(normed), normed
+
     def __call__(
         self,
         inputs: mx.array,
         cache: list[Glm5LayerCache] | None = None,
     ) -> mx.array:
         out = self.model.language_model(inputs, cache=cache)
-        if self.args.tie_word_embeddings:
-            return self.model.language_model.embed_tokens.as_linear(out)
-        return self.lm_head(out)
+        return self.project_logits(out)
+
+    def normalize_weight_key(self, key: str) -> str | None:
+        """Map checkpoint weight/EXL3 prefixes onto MLX module paths; return None to skip."""
+        if key.startswith("model.visual."):
+            return None
+        mtp_idx = self.args.num_hidden_layers
+        for mtp_prefix in (
+            f"model.language_model.layers.{mtp_idx}.",
+            f"model.layers.{mtp_idx}.",
+        ):
+            if key.startswith(mtp_prefix):
+                if self.mtp is None:
+                    return None
+                return "mtp." + key[len(mtp_prefix) :]
+        if ".shared_head." in key and not key.startswith("mtp."):
+            return None
+        if key.startswith("model.layers.") or key in (
+            "model.embed_tokens.weight",
+            "model.norm.weight",
+        ):
+            return "model.language_model." + key[len("model.") :]
+        return key
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
-        """Drop unused vision/MTP weights and align conv1d/flat key layouts."""
+        """Normalize vision/MTP keys, conv1d layout, and fp16 projection dtypes."""
         cleaned: dict[str, mx.array] = {}
         for k, v in weights.items():
-            # Skip vision tower & MTP extra layers for text-only inference
-            if k.startswith("model.visual.") or ".layers.45." in k or ".shared_head." in k:
+            mapped = self.normalize_weight_key(k)
+            if mapped is None:
                 continue
-            # Support text-only checkpoints without `.language_model.` prefix
-            if k.startswith("model.layers.") or k in ("model.embed_tokens.weight", "model.norm.weight"):
-                k = "model.language_model." + k[len("model.") :]
+            k = mapped
             # Normalize PyTorch Conv1d (C, 1, K) -> MLX Conv1d (C, K, 1)
             if k.endswith(".conv1d.weight") and v.ndim == 3 and v.shape[1] == 1:
                 v = v.swapaxes(1, 2)

@@ -52,6 +52,7 @@ class CheckpointInfo:
     bitrate_counts: dict[str, int] = field(default_factory=dict)
     codebook_counts: dict[str, int] = field(default_factory=dict)
     mlx_lm_supported: bool = True
+    has_mtp: bool = False
 
     @property
     def total_bytes(self) -> int:
@@ -152,6 +153,10 @@ def inspect_checkpoint(path_or_repo: str | Path, revision: str | None = None) ->
     non_exl3_count = 0
     exl3_bytes = 0
     non_exl3_bytes = 0
+    text_cfg = config.get("text_config", config)
+    num_hidden_layers = int(text_cfg.get("num_hidden_layers", 0) or 0)
+    mtp_marker = f".layers.{num_hidden_layers}." if num_hidden_layers > 0 else ""
+    has_mtp = False
 
     dtype_sizes = {
         "F64": 8, "I64": 8, "U64": 8,
@@ -163,6 +168,8 @@ def inspect_checkpoint(path_or_repo: str | Path, revision: str | None = None) ->
     for sf_path in _safetensors_files(model_path):
         with safe_open(str(sf_path), framework="numpy") as f:
             for key in f.keys():
+                if mtp_marker and not has_mtp and mtp_marker in key:
+                    has_mtp = True
                 sl = f.get_slice(key)
                 shape = tuple(sl.get_shape())
                 dt = sl.get_dtype()
@@ -197,6 +204,7 @@ def inspect_checkpoint(path_or_repo: str | Path, revision: str | None = None) ->
         bitrate_counts=dict(sorted(bitrate_counter.items())),
         codebook_counts=dict(sorted(codebook_counter.items())),
         mlx_lm_supported=supported,
+        has_mtp=has_mtp,
     )
 
 
@@ -212,6 +220,7 @@ def _load_scale_vec(entry: dict[str, mx.array], unpacked_key: str, packed_key: s
 def _collect_weights(
     model_path: Path,
     skip_prefixes: tuple[str, ...] = (),
+    key_normalizer: Any = None,
 ) -> tuple[dict[str, dict[str, mx.array]], dict[str, mx.array]]:
     """Read all safetensors shards, separating EXL3 layer bundles from standard weights."""
     exl3_bundles: dict[str, dict[str, mx.array]] = {}
@@ -222,12 +231,15 @@ def _collect_weights(
         for key, tensor in shard.items():
             if skip_prefixes and key.startswith(skip_prefixes):
                 continue
-            split = _split_exl3_key(key)
+            mapped_key = key_normalizer(key) if key_normalizer is not None else key
+            if mapped_key is None:
+                continue
+            split = _split_exl3_key(mapped_key)
             if split is not None:
                 prefix, sub = split
                 exl3_bundles.setdefault(prefix, {})[sub] = tensor
             else:
-                regular_weights[key] = tensor
+                regular_weights[mapped_key] = tensor
 
     # Move bias tensors belonging to EXL3 layers into their bundle
     for prefix in list(exl3_bundles.keys()):
@@ -524,21 +536,25 @@ def _load_streaming_nocache(
 ) -> tuple[int, dict[str, mx.array]]:
     """Stream-load & pack EXL3 weights directly via F_NOCACHE pread with 1.0x RAM footprint."""
     leaf_map: dict[str, nn.Module] = dict(tree_flatten(model.leaf_modules(), is_leaf=nn.Module.is_module))
+    key_normalizer = getattr(model, "normalize_weight_key", None)
     replacements: list[tuple[str, nn.Module]] = []
     regular_weights: dict[str, mx.array] = {}
 
     with _NoCacheSafetensorsReader(_safetensors_files(model_path)) as reader:
         exl3_key_bundles: dict[str, dict[str, str]] = {}
         regular_keys: dict[str, str] = {}
-        for key in reader.index:
-            if skip_prefixes and key.startswith(skip_prefixes):
+        for orig_key in reader.index:
+            if skip_prefixes and orig_key.startswith(skip_prefixes):
                 continue
-            split = _split_exl3_key(key)
+            mapped_key = key_normalizer(orig_key) if key_normalizer is not None else orig_key
+            if mapped_key is None:
+                continue
+            split = _split_exl3_key(mapped_key)
             if split is not None:
                 prefix, sub = split
-                exl3_key_bundles.setdefault(prefix, {})[sub] = key
+                exl3_key_bundles.setdefault(prefix, {})[sub] = orig_key
             else:
-                regular_keys[key] = key
+                regular_keys[mapped_key] = orig_key
 
         for prefix in list(exl3_key_bundles.keys()):
             bias_key = f"{prefix}.bias"
@@ -696,9 +712,9 @@ def _load_streaming_nocache(
                     )
                 )
 
-        # 3. Stream-load non-EXL3 weights (skipping MTP layer 45 / shared_head if unused)
-        for key in regular_keys:
-            regular_weights[key] = reader.read_mlx(key)
+        # 3. Stream-load non-EXL3 weights
+        for mapped_key, orig_key in regular_keys.items():
+            regular_weights[mapped_key] = reader.read_mlx(orig_key)
 
     if replacements:
         model.update_modules(tree_unflatten(replacements))
@@ -726,6 +742,8 @@ def load_exl3_model(
     model_class, model_args_class = _resolve_model_classes(clean_config)
     model_args = model_args_class.from_dict(clean_config)
     model = model_class(model_args)
+    if info.has_mtp and hasattr(model, "enable_mtp"):
+        model.enable_mtp()
 
     # Skip vision tower weights when loading a text-only backbone (saves RAM on multimodal EXL3 repos)
     skip_prefixes = ("model.visual.",) if not hasattr(model, "visual") and not hasattr(getattr(model, "model", None), "visual") else ()
@@ -744,7 +762,11 @@ def load_exl3_model(
             prefill_chunk_n=prefill_chunk_n,
         )
     else:
-        exl3_bundles, regular_weights = _collect_weights(model_path, skip_prefixes=skip_prefixes)
+        exl3_bundles, regular_weights = _collect_weights(
+            model_path,
+            skip_prefixes=skip_prefixes,
+            key_normalizer=getattr(model, "normalize_weight_key", None),
+        )
         num_patched = patch_model_with_exl3(
             model,
             exl3_bundles,

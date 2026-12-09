@@ -15,6 +15,21 @@ from .loader import configure_metal_memory, inspect_checkpoint, load_exl3_model,
 from .nn import EXL3Linear, EXL3SwitchLinear
 from .server import create_app
 from .spec import Codebook, parse_bitrate
+from .speculative import resolve_speculative_mode, stream_generate_speculative
+
+
+def _load_optional_draft_model(args: argparse.Namespace):
+    if not getattr(args, "draft_model", None):
+        return None
+    draft_model, _draft_tok, draft_info = load_exl3_model(
+        args.draft_model,
+        memory_limit_gb=args.mem_limit_gb,
+    )
+    print(
+        f"Loaded draft model {draft_info.model_type} ({draft_info.total_gb:.2f} GB)",
+        file=sys.stderr,
+    )
+    return draft_model
 
 
 def _cmd_info(args: argparse.Namespace) -> int:
@@ -28,6 +43,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print(f"Bitrate breakdown:  {info.bitrate_counts}")
     print(f"Codebook breakdown: {info.codebook_counts}")
     print(f"Weights footprint:  {info.total_gb:.2f} GB (EXL3: {info.exl3_bytes / 1024**3:.2f} GB)")
+    print(f"Native MTP head:    {info.has_mtp}")
     print(f"Metal working set:  {rec_gb:.2f} GB")
     return 0
 
@@ -39,9 +55,15 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         memory_limit_gb=args.mem_limit_gb,
     )
     print(
-        f"Loaded {info.model_type} ({info.num_exl3_layers} EXL3 layers, {info.total_gb:.2f} GB)",
+        f"Loaded {info.model_type} ({info.num_exl3_layers} EXL3 layers, {info.total_gb:.2f} GB"
+        f"{', native MTP' if getattr(model, 'has_mtp', False) else ''})",
         file=sys.stderr,
     )
+    draft_model = _load_optional_draft_model(args)
+    spec_req = args.speculative
+    if draft_model is not None and spec_req == "none":
+        spec_req = "draft"
+    spec_mode = resolve_speculative_mode(model, mode=spec_req, draft_model=draft_model)
     if args.warmup:
         t_w = time.perf_counter()
         warmup_model(model)
@@ -54,23 +76,46 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             add_generation_prompt=True,
         )
 
-    sampler = make_sampler(temp=args.temp, top_p=args.top_p)
     last_resp = None
-    for resp in stream_generate(
-        model,
-        tokenizer,
-        prompt=prompt,
-        max_tokens=args.max_tokens,
-        sampler=sampler,
-    ):
+    if spec_mode != "none":
+        print(
+            f"Speculative decoding: {spec_mode} (draft_tokens={args.draft_tokens})",
+            file=sys.stderr,
+        )
+        stream = stream_generate_speculative(
+            model,
+            tokenizer,
+            prompt=prompt,
+            max_tokens=args.max_tokens,
+            temp=args.temp,
+            top_p=args.top_p,
+            mode=spec_mode,
+            num_draft_tokens=args.draft_tokens,
+            draft_model=draft_model,
+        )
+    else:
+        sampler = make_sampler(temp=args.temp, top_p=args.top_p)
+        stream = stream_generate(
+            model,
+            tokenizer,
+            prompt=prompt,
+            max_tokens=args.max_tokens,
+            sampler=sampler,
+        )
+    for resp in stream:
         print(resp.text, end="", flush=True)
         last_resp = resp
     print()
     if last_resp is not None:
+        spec_str = ""
+        if getattr(last_resp, "total_draft_tokens", 0) > 0:
+            acc = last_resp.accepted_draft_tokens
+            tot = last_resp.total_draft_tokens
+            spec_str = f" | Spec: {acc}/{tot} ({100.0 * acc / tot:.1f}%)"
         print(
             f"\n[Prompt: {last_resp.prompt_tokens} tok @ {last_resp.prompt_tps:.1f} tok/s | "
             f"Gen: {last_resp.generation_tokens} tok @ {last_resp.generation_tps:.1f} tok/s | "
-            f"Peak mem: {last_resp.peak_memory:.2f} GB]",
+            f"Peak mem: {last_resp.peak_memory:.2f} GB{spec_str}]",
             file=sys.stderr,
         )
     return 0
@@ -83,16 +128,28 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         memory_limit_gb=args.mem_limit_gb,
     )
     model_id = args.model_id or info.model_path.name
+    draft_model = _load_optional_draft_model(args)
+    spec_req = args.speculative
+    if draft_model is not None and spec_req == "none":
+        spec_req = "draft"
+    spec_mode = resolve_speculative_mode(model, mode=spec_req, draft_model=draft_model)
     if not args.no_warmup:
         t_w = time.perf_counter()
         warmup_model(model)
         print(f"Warmed up Metal kernels in {time.perf_counter() - t_w:.1f}s", file=sys.stderr)
     print(
         f"Serving {model_id} ({info.model_type}, {info.num_exl3_layers} EXL3 layers, "
-        f"{info.total_gb:.2f} GB) on http://{args.host}:{args.port}/v1",
+        f"{info.total_gb:.2f} GB, speculative={spec_mode}) on http://{args.host}:{args.port}/v1",
         file=sys.stderr,
     )
-    app = create_app(model, tokenizer, model_id=model_id)
+    app = create_app(
+        model,
+        tokenizer,
+        model_id=model_id,
+        speculative_mode=spec_mode,
+        num_draft_tokens=args.draft_tokens,
+        draft_model=draft_model,
+    )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     return 0
 
@@ -174,6 +231,14 @@ def main(argv: list[str] | None = None) -> int:
     p_gen.add_argument("--top-p", type=float, default=0.95)
     p_gen.add_argument("--raw", action="store_true", help="Skip chat template")
     p_gen.add_argument("--warmup", action="store_true", help="Warm up Metal kernels before timing prompt")
+    p_gen.add_argument(
+        "--speculative",
+        choices=("none", "auto", "ngram", "mtp", "draft"),
+        default="none",
+        help="Speculative decoding mode (auto uses native MTP if present, else zero-RAM ngram)",
+    )
+    p_gen.add_argument("--draft-tokens", type=int, default=3, help="Max speculative draft tokens per step (default: 3 -> M=4 verify)")
+    p_gen.add_argument("--draft-model", default=None, help="Optional external draft model path or HF repo ID")
     p_gen.add_argument("--mem-limit-gb", type=float, default=None)
     p_gen.set_defaults(func=_cmd_generate)
 
@@ -184,6 +249,14 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--port", type=int, default=8000)
     p_srv.add_argument("--model-id", default=None, help="Advertised model name in /v1/models")
     p_srv.add_argument("--no-warmup", action="store_true", help="Skip startup Metal kernel warmup")
+    p_srv.add_argument(
+        "--speculative",
+        choices=("none", "auto", "ngram", "mtp", "draft"),
+        default="none",
+        help="Speculative decoding mode (auto uses native MTP if present, else zero-RAM ngram)",
+    )
+    p_srv.add_argument("--draft-tokens", type=int, default=3, help="Max speculative draft tokens per step")
+    p_srv.add_argument("--draft-model", default=None, help="Optional external draft model path or HF repo ID")
     p_srv.add_argument("--mem-limit-gb", type=float, default=None)
     p_srv.set_defaults(func=_cmd_serve)
 

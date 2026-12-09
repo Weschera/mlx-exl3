@@ -1195,13 +1195,14 @@ def kda_fused_metal(
 #    Eliminates ~11 Metal dispatches per KDA layer (= 374 dispatches/token)!
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def _get_kda_mega_fused_kernel(
     head_dim: int,
     conv_k: int,
     has_prehad: bool,
     gate_lower_bound: float | None,
     rms_norm_eps: float,
+    save_step_states: bool = False,
 ):
     if head_dim % 32 != 0:
         raise ValueError(f"kda_mega_fused_metal requires head_dim divisible by 32, got {head_dim}")
@@ -1266,6 +1267,34 @@ def _get_kda_mega_fused_kernel(
     sum_warps_w = " + ".join(f"s_w[{w}u]" for w in range(d_warps))
     sum_warps_w2 = " + ".join(f"s_w2[{w}u]" for w in range(d_warps))
 
+    step_save_code = """
+            // Record exact per-step KDA + conv state for O(1) speculative rollback!
+            if (dk_grp < 3u) {
+                #pragma unroll
+                for (uint j = 0u; j < CKM1; ++j) {
+                    conv_state_out[((t * B + b) * CKM1 + j) * CONV_DIM + chan] = T(cbuf[j]);
+                }
+            }
+            #pragma unroll
+            for (uint i = 0u; i < DK_T; ++i) {
+                uint dk = dk_grp * DK_T + i;
+                state_out[(t * B * H + bh) * D * D + dk * D + dv] = st[i];
+            }
+    """ if save_step_states else ""
+
+    final_write_code = "" if save_step_states else """
+        // Write updated conv_state and recurrent state ONCE!
+        if (dk_grp < 3u) {
+            #pragma unroll
+            for (uint j = 0u; j < CKM1; ++j) conv_state_out[(b * CKM1 + j) * CONV_DIM + chan] = T(cbuf[j]);
+        }
+        #pragma unroll
+        for (uint i = 0u; i < DK_T; ++i) {
+            uint dk = dk_grp * DK_T + i;
+            state_out[state_bh_base + dk * D + dv] = st[i];
+        }
+    """
+
     source = f"""
         constexpr uint D = {head_dim}u;
         constexpr uint DK_G = {dk_grp_n}u;
@@ -1282,6 +1311,7 @@ def _get_kda_mega_fused_kernel(
         uint d_warp = dv >> 5;
 
         uint bh = threadgroup_position_in_grid.x;
+        uint B = uint(mixed_qkv_shape[0]);
         uint S = uint(mixed_qkv_shape[1]);
         uint H = uint(a_log_shape[0]);
         uint QKV_DIM = H * D;
@@ -1409,23 +1439,15 @@ def _get_kda_mega_fused_kernel(
 
             // 6. Optional fused o_proj pre-Hadamard (H_128)!
             {prehad_code}
+            {step_save_code}
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }}
 
-        // Write updated conv_state and recurrent state ONCE!
-        if (dk_grp < 3u) {{
-            #pragma unroll
-            for (uint j = 0u; j < CKM1; ++j) conv_state_out[(b * CKM1 + j) * CONV_DIM + chan] = T(cbuf[j]);
-        }}
-        #pragma unroll
-        for (uint i = 0u; i < DK_T; ++i) {{
-            uint dk = dk_grp * DK_T + i;
-            state_out[state_bh_base + dk * D + dv] = st[i];
-        }}
+        {final_write_code}
     """
     glb_tag = "none" if gate_lower_bound is None else str(gate_lower_bound).replace("-", "m").replace(".", "p")
     return mx.fast.metal_kernel(
-        name=f"glm5_kda_mega_d{head_dim}_k{conv_k}_ph{int(has_prehad and head_dim == 128)}_g{glb_tag}",
+        name=f"glm5_kda_mega_d{head_dim}_k{conv_k}_ph{int(has_prehad and head_dim == 128)}_g{glb_tag}_ss{int(save_step_states)}",
         input_names=inputs,
         output_names=["out", "conv_state_out", "state_out"],
         header=_GLM5_METAL_HEADER,
@@ -1451,6 +1473,7 @@ def kda_mega_fused_metal(
     gate_lower_bound: float | None = None,
     rms_norm_eps: float = 1e-5,
     suh_o: mx.array | None = None,
+    save_step_states: bool = False,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Mega-fused KDA: conv1d+silu + forget_gate + beta + recurrence + o_norm (+ optional o_proj preHad)."""
     b, s, conv_dim = mixed_qkv.shape
@@ -1467,7 +1490,7 @@ def kda_mega_fused_metal(
 
     use_prehad = suh_o is not None and head_dim == 128
     kernel = _get_kda_mega_fused_kernel(
-        head_dim, conv_kernel_size, use_prehad, gate_lower_bound, rms_norm_eps
+        head_dim, conv_kernel_size, use_prehad, gate_lower_bound, rms_norm_eps, save_step_states
     )
     inputs = [
         mx.contiguous(mixed_qkv),
@@ -1484,16 +1507,25 @@ def kda_mega_fused_metal(
     if use_prehad:
         inputs.append(mx.contiguous(suh_o))
 
+    conv_out_shape = (
+        (s, b, conv_kernel_size - 1, conv_dim)
+        if save_step_states
+        else (b, conv_kernel_size - 1, conv_dim)
+    )
+    state_out_shape = (
+        (s, b, num_heads, head_dim, head_dim)
+        if save_step_states
+        else (b, num_heads, head_dim, head_dim)
+    )
+
     out, conv_state_out, state_out = kernel(
         inputs=inputs,
         template=[("T", dtype)],
         grid=(b * num_heads * head_dim, 4, 1),
         threadgroup=(head_dim, 4, 1),
-        output_shapes=[
-            (b, s, qkv_dim),
-            (b, conv_kernel_size - 1, conv_dim),
-            (b, num_heads, head_dim, head_dim),
-        ],
+        output_shapes=[(b, s, qkv_dim), conv_out_shape, state_out_shape],
         output_dtypes=[dtype, dtype, mx.float32],
     )
+    if save_step_states:
+        return out, conv_state_out[-1], state_out[-1], conv_state_out, state_out
     return out, conv_state_out, state_out

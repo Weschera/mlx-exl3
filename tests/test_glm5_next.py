@@ -417,10 +417,17 @@ def test_glm5_next_nocache_streaming_loader_bit_exact(tmp_path: Path):
     m_nc.load_weights(list(m_nc.sanitize(reg_nc).items()), strict=False)
     mx.eval(m_nc.parameters())
 
+    p_std = dict(tree_flatten(m_std.parameters()))
+    p_nc = dict(tree_flatten(m_nc.parameters()))
+    assert set(p_std) == set(p_nc)
+    for k in p_std:
+        np.testing.assert_array_equal(np.array(p_std[k]), np.array(p_nc[k]))
+
     tokens = mx.array([[1, 5, 12, 3, 9]], dtype=mx.int32)
     y_std = m_std(tokens)
+    mx.eval(y_std)
     y_nc = m_nc(tokens)
-    mx.eval(y_std, y_nc)
+    mx.eval(y_nc)
     np.testing.assert_array_equal(np.array(y_std), np.array(y_nc))
 
 
