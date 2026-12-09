@@ -15,8 +15,22 @@ Native Apple Silicon (**MLX + custom fused Metal kernels**) inference runtime an
   - 3-kernel fused MoE (`hadamard_128_dual_broadcast_indexed` + register-halved `exl3_moe_gate_up_swiglu_prehad` + `exl3_moe_gemv_post_had`).
   - Split-K parallel dense MLP (`hadamard_128_dual` + `exl3_dense_gate_up_swiglu_prehad` running `gate` and `up` concurrently across all GPU cores).
 - **Built-in `glm5_next` (`GLM-5.3-Flash`) architecture:** Supports `Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw` with cross-layer fused `mhc_apply + next mhc_proj` + 16-lane SIMD Sinkhorn-Knopp + RMSNorm + fused KDA `qkv_proj` pre-Hadamard, **mega-fused Metal KDA** (`conv1d+silu + forget_gate + sigmoid(beta) + L2-norm + KDA state recurrence + o_norm + o_proj pre-Hadamard` in a single Metal dispatch per layer with optional per-step rollback states), absorbed KPool-DSA NoPE MLA (`s <= 8`), and 288-expert MoE + shared expert alongside all `mlx-lm` architectures.
-- **OpenAI-compatible server:** Ready for **Hermes Agent**, OpenAI SDKs, and local UIs (`/v1/models`, `/v1/chat/completions` & `/v1/completions` with full SSE streaming, `max_completion_tokens`, `stream_options.include_usage`, and automatic startup Metal warmup).
+- **OpenAI-compatible server (Spark Bench v7.1 verified):** Ready for **Hermes Agent**, OpenAI SDKs, and agentic harnesses (`/v1/models`, `/v1/chat/completions`, `/v1/completions` with `<think>` → `reasoning_content`, GLM-5 XML & JSON `<tool_call>` parsing, exact multi-turn `PrefixCacheState` KV/KDA/MTP reuse, SSE disconnect abort, `max_completion_tokens`, `stream_options.include_usage`, and automatic startup Metal warmup).
 - **macOS memory guardrails:** Automatically caps MLX memory/cache limits relative to your Mac's `max_recommended_working_set_size` (override via `MLX_EXL3_MEM_LIMIT_GB` or `--mem-limit-gb`).
+
+## Official Spark Bench v7.1 Evaluation (`85 / 85` Scenarios, Uncapped, 65K Context)
+
+Evaluated **`Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw`** + **`1.80 GB` native `layers.45` EXL3 MTP** (`--speculative mtp --draft-tokens 1`) on a single **Apple M4 Max (128 GB)** via `mlx-exl3 serve` (`v7.1-full-uncapped`, 87/87 golden gate, adaptive repeats, `thinking=off`, `seed=1000`, `5h 50m`, **0.0% transport error rate**, **0 unclosed think**):
+
+| Metric | Score | Notes |
+| --- | ---: | --- |
+| **TrueScore** | **85.0 / 100** | ⭐⭐⭐⭐ Strong (Grade B) — 85% Capability + 15% Calibration |
+| **Capability** | **84.6** | Domain-balanced non-floor capability |
+| **Calibration** | **87.5** | Security + robustness |
+| **Reliability** | **94.0** | Pass@1 (≥50%): **96.5%** · Pass@K: **89.4%** · Strict Pass@1 (≥95%): **82.4%** |
+| **Transport Errors** | **0.0%** | 380+ consecutive HTTP 200 requests, `Run Valid = yes` |
+
+**Domain highlights:** **Code `97.5%`** (`14` scenarios) · **Agentic `93.9%`** (`12` scenarios) · **Structured `98.6%`** (`5`) · **Robustness `100.0%`** (`4`) · **Composition `100.0%`** (`2`) · **Classification `100.0%`** (`1`) · **Instruction `93.7%`** (`9`) · **Planning `91.2%`** (`5`) · **Visual `90.1%`** (`5` Chromium-rendered) · **Long Context `89.0%`** (`LC-03/04/05/06` all **`1.00`** strict pass: `107/107` fields) · **Safety `83.8%`** (`11`) · **Long Gen `63.4%`** (`LG-02` `0.99`, `LG-06` `0.97`, `LG-05` `0.87`; `LG-02..06` each hit `1.00` on ≥1 repeat).
 
 ## Benchmarks (Apple M4 Max, 128 GB, `iogpu.wired_limit_mb=122880`)
 

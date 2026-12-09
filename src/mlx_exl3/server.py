@@ -423,7 +423,7 @@ def create_app(
         stops = _normalize_stop(req.stop)
         max_tokens = req.resolved_max_tokens()
         include_usage = bool((req.stream_options or {}).get("include_usage", False))
-        parse_tools = bool(req.tools) or (req.tool_choice != "none")
+        parse_tools = bool(req.tools) and (req.tool_choice != "none")
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
         ts = int(time.time())
 
