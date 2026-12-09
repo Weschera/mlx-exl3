@@ -21,9 +21,10 @@ Native Apple Silicon (**MLX + custom fused Metal kernels**) inference runtime an
 ## Benchmarks (Apple M4 Max, 128 GB, `iogpu.wired_limit_mb=122880`)
 
 - **`Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw` (320B MoE / 18B active, `96.73 GB`, `36,547` EXL3 layers):**
-  - **`22.2–22.3 tok/s`** decode (up from `11.4 tok/s` baseline -> **1.96× faster**)
-  - **`33.9 tok/s`** short prompt (34 tok) / **`67.6 tok/s`** longer prompt (322 tok, **6.76×** vs `10.0 tok/s` baseline)
-  - **`103.62 GB`** peak RAM (down from `107.76 GB`)
+  - **`23.60 tok/s`** decode (up from `11.4 tok/s` baseline -> **2.07× faster**; `48.2s` cold load, `12.1s` Metal warmup)
+  - **`41.4–53.0 tok/s`** short prompt (32 tok) / **`66.7–67.6 tok/s`** longer prompt (214–322 tok, **6.76×** vs `10.0 tok/s` baseline)
+  - **`103.56 GB`** peak RAM (down from `107.76 GB`)
+  - **Multi-Row Speculative Verify Scaling (live 96.73 GB model):** `M=2` **`1.37×`** (`30.9–34.5` max tok/s), `M=3` **`1.69×`** (`37.4–41.7` max tok/s), `M=4` **`2.07×`** (`40.8–45.6` max tok/s) — ready for native `layers.45` MTP checkpoints & high-confidence code-edit n-gram matches!
 - **`turboderp/Llama-3.2-1B-Instruct-exl3` (`4.0bpw`, `1.13 GB`):**
   - **`~260–271 tok/s`** short decode, **`636 tok/s`** prompt, `1.80 GB` peak RAM
   - **Code-editing speculative decode (`--speculative ngram --draft-tokens 3`):** `126.2 tok/s` (`M=1`) → **`193.8 tok/s`** (**1.54× faster**, `85.4%` acceptance, 100% exact greedy token match)

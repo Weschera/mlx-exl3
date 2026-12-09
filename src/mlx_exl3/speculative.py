@@ -118,7 +118,7 @@ class NgramDrafter:
     On a miss, returns `[]` so the caller runs standard M=1 decode with zero overhead.
     """
 
-    def __init__(self, max_n: int = 4, min_n: int = 2):
+    def __init__(self, max_n: int = 4, min_n: int = 3):
         self.max_n = max_n
         self.min_n = min_n
         self.history: list[int] = []
