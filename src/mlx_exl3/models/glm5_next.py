@@ -1,0 +1,1063 @@
+"""MLX implementation of GLM-5.3-Flash (`glm5_next` / `Glm5NextForConditionalGeneration`).
+
+Supports the exact text backbone of Mia-AiLab/GLM-5.3-Flash-EXL3 checkpoints:
+  - Manifold-Constrained Hyper-Connections (mHC) with Sinkhorn-Knopp mixing
+    (`hc_attn_{fn,base,scale}`, `hc_ffn_{fn,base,scale}`) and unweighted mean collapse.
+  - Kimi Delta Attention (KDA) linear attention layers (34/45 layers) with fused
+    `qkv_proj`, causal depthwise `conv1d`, per-channel forget gate, and gated RMSNorm.
+  - NoPE Multi-head Latent Attention with KPool-compressed DeepSeek Sparse Attention
+    (DSA) indexer (11/45 layers) and compressed latent KV caching.
+  - Clamped SwiGLU (`swiglu_limit`) dense MLPs (layers 0..2) and sigmoid `noaux_tc`
+    288-expert MoE (`SwitchLinear` -> `EXL3SwitchLinear`) + shared expert (layers 3..44).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+from typing import Any
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx_lm.models.cache import ArraysCache
+from mlx_lm.models.switch_layers import SwitchLinear
+
+from ..glm5_kernels import (
+    kda_fused_metal,
+    mhc_apply_and_next_rmsnorm_metal,
+    mhc_apply_metal,
+    mhc_fused_compute_metal,
+    mhc_fused_compute_rmsnorm_metal,
+)
+from ..kernels import (
+    exl3_dense_gate_up_swiglu_prehad,
+    exl3_gemv_post_had,
+    exl3_moe_gate_up_swiglu_prehad,
+    exl3_moe_gemv_post_had,
+    hadamard_128_dual,
+    hadamard_128_dual_broadcast_indexed,
+)
+from ..nn import EXL3Linear, EXL3SwitchLinear
+
+
+class Glm5LayerCache(ArraysCache):
+    """mlx-lm compatible cache storing per-layer KDA or KPool-DSA state plus offset."""
+
+    def __init__(self, size: int):
+        super().__init__(size)
+        self.offset: int = 0
+
+
+@dataclass
+class Glm5NextModelArgs:
+    """Configuration dataclass for GLM-5.3-Flash (`glm5_next` / `glm5_next_text`)."""
+
+    model_type: str = "glm5_next"
+    vocab_size: int = 154880
+    hidden_size: int = 4096
+    intermediate_size: int = 12288
+    moe_intermediate_size: int = 2048
+    num_hidden_layers: int = 45
+    num_attention_heads: int = 64
+    num_key_value_heads: int = 64
+    q_lora_rank: int = 1536
+    kv_lora_rank: int = 512
+    qk_nope_head_dim: int = 256
+    qk_rope_head_dim: int = 0
+    v_head_dim: int = 256
+    rms_norm_eps: float = 1e-5
+    attention_bias: bool = False
+    tie_word_embeddings: bool = False
+
+    # Layer schedule
+    layer_types: list[str] = field(default_factory=list)
+    mlp_layer_types: list[str] = field(default_factory=list)
+    indexer_types: list[str] = field(default_factory=list)
+    first_k_dense_replace: int = 3
+
+    # KDA linear attention
+    linear_num_heads: int = 64
+    linear_head_dim: int = 128
+    linear_conv_kernel_size: int = 4
+    linear_gate_lower_bound: float | None = -5.0
+
+    # KPool-DSA indexer
+    index_n_heads: int = 32
+    index_head_dim: int = 128
+    index_topk: int = 2048
+    index_kpool: int = 4
+    index_kpool_always_select_tail: bool = True
+
+    # mHC hyper-connections
+    hc_mult: int = 4
+    hc_sinkhorn_iters: int = 20
+    hc_eps: float = 1e-6
+
+    # MoE routing & SwiGLU clamp
+    n_routed_experts: int = 288
+    n_shared_experts: int = 1
+    num_experts_per_tok: int = 8
+    routed_scaling_factor: float = 2.5
+    norm_topk_prob: bool = True
+    n_group: int = 1
+    topk_group: int = 1
+    swiglu_limit: float = 10.0
+
+    @classmethod
+    def from_dict(cls, params: dict[str, Any]) -> Glm5NextModelArgs:
+        text = params.get("text_config", params)
+        la = text.get("linear_attn_config", {})
+        num_layers = int(text.get("num_hidden_layers", 45))
+        first_k = int(text.get("first_k_dense_replace", 3))
+
+        layer_types = list(text.get("layer_types") or [])
+        if not layer_types:
+            full_set = set(la.get("full_attn_layers", []))
+            layer_types = [
+                "deepseek_sparse_attention" if i in full_set else "linear_attention"
+                for i in range(num_layers)
+            ]
+
+        mlp_types = list(text.get("mlp_layer_types") or [])
+        if not mlp_types:
+            mlp_types = ["dense" if i < first_k else "sparse" for i in range(num_layers)]
+
+        indexer_types = list(text.get("indexer_types") or ["full"] * num_layers)
+
+        return cls(
+            model_type=str(params.get("model_type", "glm5_next")),
+            vocab_size=int(text.get("vocab_size", 154880)),
+            hidden_size=int(text.get("hidden_size", 4096)),
+            intermediate_size=int(text.get("intermediate_size", 12288)),
+            moe_intermediate_size=int(text.get("moe_intermediate_size", 2048)),
+            num_hidden_layers=num_layers,
+            num_attention_heads=int(text.get("num_attention_heads", 64)),
+            num_key_value_heads=int(text.get("num_key_value_heads", 64)),
+            q_lora_rank=int(text.get("q_lora_rank", 1536)),
+            kv_lora_rank=int(text.get("kv_lora_rank", 512)),
+            qk_nope_head_dim=int(text.get("qk_nope_head_dim", 256)),
+            qk_rope_head_dim=int(text.get("qk_rope_head_dim", 0)),
+            v_head_dim=int(text.get("v_head_dim", 256)),
+            rms_norm_eps=float(text.get("rms_norm_eps", 1e-5)),
+            attention_bias=bool(text.get("attention_bias", False)),
+            tie_word_embeddings=bool(
+                params.get("tie_word_embeddings", text.get("tie_word_embeddings", False))
+            ),
+            layer_types=layer_types,
+            mlp_layer_types=mlp_types,
+            indexer_types=indexer_types,
+            first_k_dense_replace=first_k,
+            linear_num_heads=int(la.get("num_heads", 64)),
+            linear_head_dim=int(la.get("head_dim", 128)),
+            linear_conv_kernel_size=int(la.get("short_conv_kernel_size", 4)),
+            linear_gate_lower_bound=la.get("gate_lower_bound", -5.0),
+            index_n_heads=int(text.get("index_n_heads", 32)),
+            index_head_dim=int(text.get("index_head_dim", 128)),
+            index_topk=int(text.get("index_topk", 2048)),
+            index_kpool=int(text.get("index_kpool", 4)),
+            index_kpool_always_select_tail=bool(text.get("index_kpool_always_select_tail", True)),
+            hc_mult=int(text.get("hc_mult", 4)),
+            hc_sinkhorn_iters=int(text.get("hc_sinkhorn_iters", 20)),
+            hc_eps=float(text.get("hc_eps", 1e-6)),
+            n_routed_experts=int(text.get("n_routed_experts", text.get("num_local_experts", 288))),
+            n_shared_experts=int(text.get("n_shared_experts", 1)),
+            num_experts_per_tok=int(text.get("num_experts_per_tok", 8)),
+            routed_scaling_factor=float(text.get("routed_scaling_factor", 2.5)),
+            norm_topk_prob=bool(text.get("norm_topk_prob", True)),
+            n_group=int(text.get("n_group", 1)),
+            topk_group=int(text.get("topk_group", 1)),
+            swiglu_limit=float(text.get("swiglu_limit", 10.0)),
+        )
+
+
+@mx.compile
+def _clamped_swiglu_compiled(gate: mx.array, up: mx.array, limit: mx.array) -> mx.array:
+    gate = mx.minimum(gate, limit)
+    up = mx.clip(up, -limit, limit)
+    return nn.silu(gate) * up
+
+
+def _clamped_swiglu(gate: mx.array, up: mx.array, limit: float) -> mx.array:
+    if limit > 0.0:
+        return _clamped_swiglu_compiled(gate, up, mx.array(limit, dtype=gate.dtype))
+    return nn.silu(gate) * up
+
+
+@mx.compile
+def _rmsnorm_gated_compiled(x: mx.array, gate: mx.array, weight: mx.array, eps: float) -> mx.array:
+    xf = x.astype(mx.float32)
+    xf = xf * mx.rsqrt(mx.mean(xf * xf, axis=-1, keepdims=True) + eps)
+    xf = xf * weight.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))
+    return xf.astype(x.dtype)
+
+
+@mx.compile
+def _conv1d_step_silu_compiled(x_ext: mx.array, w_t: mx.array) -> mx.array:
+    return nn.silu(mx.sum(x_ext * w_t, axis=1, keepdims=True))
+
+
+@mx.compile
+def _forget_gate_softplus_compiled(fg: mx.array, dt_bias: mx.array, a_log: mx.array) -> mx.array:
+    g = fg.astype(mx.float32) + dt_bias.astype(mx.float32)
+    g = g.reshape(fg.shape[0], fg.shape[1], a_log.shape[0], -1)
+    decay_rate = mx.exp(a_log.astype(mx.float32)).reshape(1, 1, a_log.shape[0], 1)
+    g_sp = mx.where(g > 20.0, g, mx.log(1.0 + mx.exp(g)))
+    return -decay_rate * g_sp
+
+
+def _l2norm_fp32(x: mx.array, eps: float = 1e-6) -> mx.array:
+    inv_norm = mx.sqrt(mx.sum(x * x, axis=-1, keepdims=True) + eps)
+    return x / inv_norm
+
+
+def _mhc_compute(
+    hidden_streams: mx.array,
+    fn: mx.array,
+    base: mx.array,
+    scale: mx.array,
+    *,
+    hc_mult: int,
+    sinkhorn_iters: int,
+    hc_eps: float,
+    rms_norm_eps: float,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Compute mHC (post, comb, collapsed) in a single fused Metal dispatch."""
+    return mhc_fused_compute_metal(
+        hidden_streams,
+        fn,
+        base,
+        scale,
+        hc_mult=hc_mult,
+        sinkhorn_iters=sinkhorn_iters,
+        hc_eps=hc_eps,
+        rms_norm_eps=rms_norm_eps,
+    )
+
+
+def _mhc_apply(
+    residual: mx.array,
+    block_out: mx.array,
+    post: mx.array,
+    comb: mx.array,
+) -> mx.array:
+    return mhc_apply_metal(residual, block_out, post, comb)
+
+
+# ---------------------------------------------------------------------------
+# MLP & MoE blocks
+# ---------------------------------------------------------------------------
+
+@mx.compile
+def _moe_combine_compiled(y: mx.array, weights: mx.array) -> mx.array:
+    return mx.sum(y * weights[..., None], axis=-2)
+
+
+@mx.compile
+def _moe_combine_add_compiled(y: mx.array, weights: mx.array, shared: mx.array) -> mx.array:
+    return mx.sum(y * weights[..., None], axis=-2) + shared
+
+
+class Glm5NextMLP(nn.Module):
+    """Clamped-SwiGLU dense MLP (layers 0..2 and shared expert)."""
+
+    def __init__(self, hidden_size: int, intermediate_size: int, swiglu_limit: float = 10.0):
+        super().__init__()
+        self.swiglu_limit = swiglu_limit
+        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        # Fused Split-K EXL3 dense MLP path for decode (eliminates 3 dispatches + runs gate & up concurrently!)
+        if (
+            isinstance(self.gate_proj, EXL3Linear)
+            and isinstance(self.up_proj, EXL3Linear)
+            and isinstance(self.down_proj, EXL3Linear)
+            and self.gate_proj.block_major
+            and self.up_proj.block_major
+            and self.down_proj.block_major
+            and self.gate_proj.bitrate == self.up_proj.bitrate
+            and self.gate_proj.codebook == self.up_proj.codebook
+            and "bias" not in self.gate_proj
+            and "bias" not in self.up_proj
+        ):
+            orig_lead = x.shape[:-1]
+            rows = 1
+            for dim_s in orig_lead:
+                rows *= dim_s
+            if rows <= self.gate_proj.gemv_threshold:
+                xh_g, xh_u = hadamard_128_dual(x, self.gate_proj["suh"], self.up_proj["suh"])
+                act_h = exl3_dense_gate_up_swiglu_prehad(
+                    xh_g,
+                    xh_u,
+                    self.gate_proj["trellis"],
+                    self.gate_proj["svh"],
+                    self.up_proj["trellis"],
+                    self.up_proj["svh"],
+                    self.down_proj["suh"],
+                    codebook=self.gate_proj.codebook,
+                    swiglu_limit=self.swiglu_limit,
+                )
+                down_bias = self.down_proj["bias"] if "bias" in self.down_proj else None
+                y = exl3_gemv_post_had(
+                    act_h,
+                    self.down_proj["trellis"],
+                    self.down_proj["svh"],
+                    codebook=self.down_proj.codebook,
+                    bias=down_bias,
+                    out_dtype=x.dtype,
+                    block_major=True,
+                )
+                return y.reshape(*orig_lead, self.down_proj.out_features)
+
+        return self.down_proj(_clamped_swiglu(self.gate_proj(x), self.up_proj(x), self.swiglu_limit))
+
+
+class Glm5NextRouter(nn.Module):
+    """Sigmoid noaux_tc router matching `mlp.gate.{weight,e_score_correction_bias}`."""
+
+    def __init__(self, args: Glm5NextModelArgs):
+        super().__init__()
+        self.top_k = args.num_experts_per_tok
+        self.num_experts = args.n_routed_experts
+        self.routed_scaling_factor = args.routed_scaling_factor
+        self.norm_topk_prob = args.norm_topk_prob
+        self.weight = mx.zeros((args.n_routed_experts, args.hidden_size), dtype=mx.float32)
+        self.e_score_correction_bias = mx.zeros((args.n_routed_experts,), dtype=mx.float32)
+
+    def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:
+        logits = x.astype(mx.float32) @ self.weight.astype(mx.float32).T
+        scores = mx.sigmoid(logits)
+        choice_scores = scores + self.e_score_correction_bias.astype(mx.float32)
+        topk_idx = mx.argpartition(-choice_scores, kth=self.top_k - 1, axis=-1)[..., : self.top_k]
+        topk_weights = mx.take_along_axis(scores, topk_idx, axis=-1)
+        if self.norm_topk_prob:
+            topk_weights = topk_weights / (mx.sum(topk_weights, axis=-1, keepdims=True) + 1e-20)
+        topk_weights = (topk_weights * self.routed_scaling_factor).astype(x.dtype)
+        return topk_idx, topk_weights
+
+
+class Glm5NextSwitchMLP(nn.Module):
+    """Stacked MoE expert projections (patched automatically into EXL3SwitchLinear)."""
+
+    def __init__(self, args: Glm5NextModelArgs):
+        super().__init__()
+        self.swiglu_limit = args.swiglu_limit
+        self.gate_proj = SwitchLinear(
+            args.hidden_size, args.moe_intermediate_size, args.n_routed_experts, bias=False
+        )
+        self.up_proj = SwitchLinear(
+            args.hidden_size, args.moe_intermediate_size, args.n_routed_experts, bias=False
+        )
+        self.down_proj = SwitchLinear(
+            args.moe_intermediate_size, args.hidden_size, args.n_routed_experts, bias=False
+        )
+
+    def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
+        # Ultra-fast 3-kernel fused EXL3 MoE path (eliminates 10 kernel launches + 8x input copy!)
+        if (
+            isinstance(self.gate_proj, EXL3SwitchLinear)
+            and isinstance(self.up_proj, EXL3SwitchLinear)
+            and isinstance(self.down_proj, EXL3SwitchLinear)
+            and self.gate_proj.block_major
+            and self.up_proj.block_major
+            and self.down_proj.block_major
+            and self.gate_proj.bitrate == self.up_proj.bitrate
+            and self.gate_proj.codebook == self.up_proj.codebook
+            and "bias" not in self.gate_proj
+            and "bias" not in self.up_proj
+        ):
+            orig_batch = x.shape[:-1]
+            top_k = indices.shape[-1]
+            xh_g, xh_u = hadamard_128_dual_broadcast_indexed(
+                x, self.gate_proj["suh"], self.up_proj["suh"], indices
+            )
+            act_h = exl3_moe_gate_up_swiglu_prehad(
+                xh_g,
+                xh_u,
+                self.gate_proj["trellis"],
+                self.gate_proj["svh"],
+                self.up_proj["trellis"],
+                self.up_proj["svh"],
+                self.down_proj["suh"],
+                indices,
+                codebook=self.gate_proj.codebook,
+                swiglu_limit=self.swiglu_limit,
+            )
+            down_bias = self.down_proj["bias"] if "bias" in self.down_proj else None
+            y = exl3_moe_gemv_post_had(
+                act_h,
+                self.down_proj["trellis"],
+                self.down_proj["svh"],
+                indices,
+                codebook=self.down_proj.codebook,
+                bias=down_bias,
+                out_dtype=x.dtype,
+                block_major=True,
+            )
+            return y.reshape(*orig_batch, top_k, self.down_proj.output_dims)
+
+        x_in = mx.expand_dims(x, (-2, -3))
+        gate = self.gate_proj(x_in, indices)
+        up = self.up_proj(x_in, indices)
+        act = _clamped_swiglu(gate, up, self.swiglu_limit)
+        return self.down_proj(act, indices).squeeze(-2)
+
+
+class Glm5NextMoE(nn.Module):
+    """288-expert top-8 MoE + shared expert."""
+
+    def __init__(self, args: Glm5NextModelArgs):
+        super().__init__()
+        self.gate = Glm5NextRouter(args)
+        self.switch_mlp = Glm5NextSwitchMLP(args)
+        self.shared_experts = (
+            Glm5NextMLP(
+                args.hidden_size,
+                args.moe_intermediate_size * args.n_shared_experts,
+                swiglu_limit=args.swiglu_limit,
+            )
+            if args.n_shared_experts > 0
+            else None
+        )
+
+    def __call__(self, x: mx.array) -> mx.array:
+        inds, weights = self.gate(x)
+        y = self.switch_mlp(x, inds)
+        if self.shared_experts is not None:
+            return _moe_combine_add_compiled(y, weights, self.shared_experts(x))
+        return _moe_combine_compiled(y, weights)
+
+
+# ---------------------------------------------------------------------------
+# KDA Linear Attention (34 / 45 layers)
+# ---------------------------------------------------------------------------
+
+class Glm5NextRMSNormGated(nn.Module):
+    """FP32 RMSNorm followed by sigmoid gating (`o_norm`)."""
+
+    def __init__(self, dim: int, eps: float = 1e-5):
+        super().__init__()
+        self.eps = eps
+        self.weight = mx.ones((dim,), dtype=mx.float32)
+
+    def __call__(self, x: mx.array, gate: mx.array) -> mx.array:
+        return _rmsnorm_gated_compiled(x, gate, self.weight, self.eps)
+
+
+class Glm5NextLinearAttention(nn.Module):
+    """Kimi Delta Attention (KDA) matching EXL3 checkpoint key layout (fused `qkv_proj`)."""
+
+    def __init__(self, args: Glm5NextModelArgs, layer_idx: int):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.hidden_size = args.hidden_size
+        self.num_heads = args.linear_num_heads
+        self.head_dim = args.linear_head_dim
+        self.qkv_dim = self.num_heads * self.head_dim
+        self.conv_dim = self.qkv_dim * 3
+        self.conv_kernel_size = args.linear_conv_kernel_size
+        self.gate_lower_bound = args.linear_gate_lower_bound
+
+        # Fused QKV projection (quantized in EXL3 checkpoints)
+        self.qkv_proj = nn.Linear(self.hidden_size, self.conv_dim, bias=False)
+
+        # Depthwise causal conv1d weight stored as (conv_dim, 1, kernel_size) or (conv_dim, kernel_size)
+        self.conv1d = nn.Conv1d(
+            in_channels=self.conv_dim,
+            out_channels=self.conv_dim,
+            kernel_size=self.conv_kernel_size,
+            groups=self.conv_dim,
+            bias=False,
+        )
+
+        # Flat forget gate parameters matching checkpoint keys
+        self.f_a_proj = nn.Linear(self.hidden_size, self.head_dim, bias=False)
+        self.f_b_proj = nn.Linear(self.head_dim, self.qkv_dim, bias=False)
+        self.dt_bias = mx.zeros((self.qkv_dim,), dtype=mx.float32)
+        self.A_log = mx.zeros((self.num_heads,), dtype=mx.float32)
+
+        # Input beta gate & output gate
+        self.b_proj = nn.Linear(self.hidden_size, self.num_heads, bias=False)
+        self.g_a_proj = nn.Linear(self.hidden_size, self.head_dim, bias=False)
+        self.g_b_proj = nn.Linear(self.head_dim, self.qkv_dim, bias=False)
+
+        self.o_norm = Glm5NextRMSNormGated(self.head_dim, eps=args.rms_norm_eps)
+        self.o_proj = nn.Linear(self.qkv_dim, self.hidden_size, bias=False)
+
+    def _causal_conv1d_silu(
+        self, x: mx.array, cache: Glm5LayerCache | None
+    ) -> mx.array:
+        b, s, c = x.shape
+        k = self.conv_kernel_size
+        w = self.conv1d.weight
+        # Normalize weight to (C, K) regardless of (C, K, 1) or (C, 1, K)
+        if w.ndim == 3:
+            w = w.squeeze(-1) if w.shape[-1] == 1 else w.squeeze(1)
+        w = w.astype(x.dtype)  # (C, K)
+
+        if cache is not None and cache[0] is not None:
+            conv_state = cache[0]
+        else:
+            conv_state = mx.zeros((b, k - 1, c), dtype=x.dtype)
+
+        x_ext = mx.concatenate([conv_state, x], axis=1)  # (B, S + K - 1, C)
+        if cache is not None:
+            cache[0] = x_ext[:, -(k - 1) :, :]
+
+        if s == 1:
+            return _conv1d_step_silu_compiled(x_ext, w.T)
+
+        out = mx.zeros_like(x)
+        for j in range(k):
+            out = out + x_ext[:, j : j + s, :] * w[:, j]
+        return nn.silu(out)
+
+    def _forget_gate(self, hidden_states: mx.array) -> mx.array:
+        fg = self.f_b_proj(self.f_a_proj(hidden_states))
+        if self.gate_lower_bound is None:
+            return _forget_gate_softplus_compiled(fg, self.dt_bias, self.A_log)
+        b, s, _ = hidden_states.shape
+        g = (fg.astype(mx.float32) + self.dt_bias.astype(mx.float32)).reshape(
+            b, s, self.num_heads, self.head_dim
+        )
+        decay_rate = mx.exp(self.A_log.astype(mx.float32)).reshape(1, 1, self.num_heads, 1)
+        return float(self.gate_lower_bound) * mx.sigmoid(decay_rate * g)
+
+    def _kda_recurrent(
+        self,
+        q: mx.array,
+        k: mx.array,
+        v: mx.array,
+        g: mx.array,
+        beta: mx.array,
+        state: mx.array | None,
+    ) -> tuple[mx.array, mx.array]:
+        b, s, h, d = q.shape
+        qf = _l2norm_fp32(q.astype(mx.float32)) * (d ** -0.5)
+        kf = _l2norm_fp32(k.astype(mx.float32))
+        vf = v.astype(mx.float32)
+        gf = g.astype(mx.float32)
+        bf = beta.astype(mx.float32)
+
+        if state is None:
+            state = mx.zeros((b, h, d, d), dtype=mx.float32)
+        else:
+            state = state.astype(mx.float32)
+
+        outs = []
+        for t in range(s):
+            q_t = qf[:, t]                      # (B, H, D)
+            k_t = kf[:, t]                      # (B, H, D)
+            v_t = vf[:, t]                      # (B, H, D)
+            g_t = mx.exp(gf[:, t])[..., None]   # (B, H, D, 1)
+            b_t = bf[:, t][..., None]           # (B, H, 1)
+
+            state = state * g_t
+            kv_mem = mx.sum(state * k_t[..., None], axis=-2)  # (B, H, D)
+            delta = (v_t - kv_mem) * b_t
+            state = state + k_t[..., None] * delta[..., None, :]
+            out_t = mx.sum(state * q_t[..., None], axis=-2)
+            outs.append(out_t)
+
+        out = mx.stack(outs, axis=1).astype(q.dtype)
+        return out, state
+
+    def __call__(
+        self,
+        hidden_states: mx.array,
+        cache: Glm5LayerCache | None = None,
+    ) -> mx.array:
+        b, s, _ = hidden_states.shape
+        mixed_qkv = self.qkv_proj(hidden_states)
+        mixed_qkv = self._causal_conv1d_silu(mixed_qkv, cache)
+
+        q, k, v = mx.split(mixed_qkv, 3, axis=-1)
+        q = q.reshape(b, s, self.num_heads, self.head_dim)
+        k = k.reshape(b, s, self.num_heads, self.head_dim)
+        v = v.reshape(b, s, self.num_heads, self.head_dim)
+
+        g = self._forget_gate(hidden_states)
+        beta = mx.sigmoid(self.b_proj(hidden_states).astype(mx.float32))
+
+        state = cache[1] if cache is not None else None
+        if self.head_dim % 32 == 0:
+            core_out, new_state = kda_fused_metal(q, k, v, g, beta, state)
+        else:
+            core_out, new_state = self._kda_recurrent(q, k, v, g, beta, state)
+        if cache is not None:
+            cache[1] = new_state
+            cache.offset += s
+
+        gate = self.g_b_proj(self.g_a_proj(hidden_states)).reshape(b, s, self.num_heads, self.head_dim)
+        out = self.o_norm(core_out, gate).reshape(b, s, self.qkv_dim)
+        return self.o_proj(out)
+
+
+# ---------------------------------------------------------------------------
+# KPool-DSA NoPE Multi-head Latent Attention (11 / 45 layers)
+# ---------------------------------------------------------------------------
+
+class Glm5NextIndexer(nn.Module):
+    """Learned KPool-compressed DSA indexer matching checkpoint keys."""
+
+    def __init__(self, args: Glm5NextModelArgs):
+        super().__init__()
+        self.n_heads = args.index_n_heads
+        self.head_dim = args.index_head_dim
+        self.index_topk = args.index_topk
+        self.index_kpool = args.index_kpool
+        self.always_select_tail = args.index_kpool_always_select_tail
+        self.softmax_scale = self.head_dim ** -0.5
+
+        self.wq_b = nn.Linear(args.q_lora_rank, self.n_heads * self.head_dim, bias=False)
+        self.wk = nn.Linear(args.hidden_size, self.head_dim, bias=False)
+        self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
+        self.weights_proj = nn.Linear(args.hidden_size, self.n_heads, bias=False)
+        self.index_kpool_compress_ape = mx.zeros((self.index_kpool, self.head_dim), dtype=mx.float16)
+        self.index_kpool_compress_gate = mx.zeros((self.head_dim, args.hidden_size), dtype=mx.float16)
+
+    def __call__(
+        self,
+        hidden_states: mx.array,
+        q_resid: mx.array,
+        past_len: int,
+        cache: Glm5LayerCache | None,
+    ) -> mx.array | None:
+        """Update compressed key pool cache; return top-k KV indices if total_len > index_topk."""
+        b, s, _ = hidden_states.shape
+        g = self.index_kpool
+        total_len = past_len + s
+
+        ik = self.k_norm(self.wk(hidden_states))                                      # (B, S, D_idx)
+        ig = hidden_states @ self.index_kpool_compress_gate.astype(hidden_states.dtype).T  # (B, S, D_idx)
+        kg = mx.concatenate([ik, ig], axis=-1)                                        # (B, S, 2*D_idx)
+
+        if cache is not None and cache[2] is not None:
+            kg = mx.concatenate([cache[2], kg], axis=1)
+
+        n_complete = kg.shape[1] // g
+        rem = kg.shape[1] % g
+        new_tail = kg[:, n_complete * g :, :] if rem > 0 else None
+
+        if n_complete > 0:
+            groups = kg[:, : n_complete * g, :].reshape(b, n_complete, g, 2 * self.head_dim)
+            g_keys = groups[..., : self.head_dim]
+            g_gates = groups[..., self.head_dim :].astype(mx.float32)
+            w = mx.softmax(g_gates + self.index_kpool_compress_ape.astype(mx.float32), axis=2)
+            k_comp = mx.sum(w.astype(g_keys.dtype) * g_keys, axis=2)  # (B, n_complete, D_idx)
+            if cache is not None and cache[1] is not None:
+                k_groups = mx.concatenate([cache[1], k_comp], axis=1)
+            else:
+                k_groups = k_comp
+        else:
+            k_groups = cache[1] if cache is not None else None
+
+        if cache is not None:
+            cache[1] = k_groups
+            cache[2] = new_tail
+
+        # Fast exact path: when total_len <= index_topk, every causal token is within budget
+        if total_len <= self.index_topk or k_groups is None:
+            return None
+
+        # Score complete groups against queries
+        iq = self.wq_b(q_resid).reshape(b, s, self.n_heads, self.head_dim).astype(mx.float32)
+        # (B, S, H_idx, D_idx) @ (B, 1, D_idx, G_tot) -> (B, S, H_idx, G_tot)
+        kg_f = k_groups.astype(mx.float32).swapaxes(-1, -2)[:, None, :, :]
+        raw = mx.maximum(mx.matmul(iq, kg_f) * self.softmax_scale, 0.0)
+        head_w = self.weights_proj(hidden_states).astype(mx.float32) * (self.n_heads ** -0.5)
+        scores = mx.matmul(head_w[:, :, None, :], raw).squeeze(-2)  # (B, S, G_tot)
+
+        # Causal mask over complete groups: query at pos can attend to groups < (pos + 1) // g
+        q_pos = mx.arange(past_len, total_len, dtype=mx.int32)[None, :, None]
+        complete_groups = (q_pos + 1) // g
+        g_ids = mx.arange(k_groups.shape[1], dtype=mx.int32)[None, None, :]
+        scores = mx.where(g_ids < complete_groups, scores, mx.array(-1e9, dtype=mx.float32))
+
+        group_budget = min(self.index_topk // g, k_groups.shape[1])
+        top_g = mx.argpartition(-scores, kth=group_budget - 1, axis=-1)[..., :group_budget]
+        offsets = mx.arange(g, dtype=mx.int32)
+        kv_idx = (top_g[..., None] * g + offsets).reshape(b, s, group_budget * g)
+
+        if self.always_select_tail and g > 1:
+            tail_idx = complete_groups * g + offsets[:-1]
+            tail_idx = mx.where(tail_idx <= q_pos, tail_idx, mx.array(-1, dtype=mx.int32))
+            kv_idx = mx.concatenate([kv_idx, tail_idx], axis=-1)
+
+        return kv_idx
+
+
+class Glm5NextAttention(nn.Module):
+    """NoPE Multi-head Latent Attention with KPool-DSA indexer."""
+
+    def __init__(self, args: Glm5NextModelArgs, layer_idx: int):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.num_heads = args.num_attention_heads
+        self.q_lora_rank = args.q_lora_rank
+        self.kv_lora_rank = args.kv_lora_rank
+        self.qk_nope_head_dim = args.qk_nope_head_dim
+        self.qk_rope_head_dim = args.qk_rope_head_dim
+        self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        self.v_head_dim = args.v_head_dim
+        self.scale = self.qk_head_dim ** -0.5
+
+        self.q_a_proj = nn.Linear(args.hidden_size, self.q_lora_rank, bias=args.attention_bias)
+        self.q_a_layernorm = nn.RMSNorm(self.q_lora_rank, eps=args.rms_norm_eps)
+        self.q_b_proj = nn.Linear(self.q_lora_rank, self.num_heads * self.qk_head_dim, bias=False)
+
+        self.kv_a_proj_with_mqa = nn.Linear(
+            args.hidden_size,
+            self.kv_lora_rank + self.qk_rope_head_dim,
+            bias=args.attention_bias,
+        )
+        self.kv_a_layernorm = nn.RMSNorm(self.kv_lora_rank, eps=args.rms_norm_eps)
+        self.kv_b_proj = nn.Linear(
+            self.kv_lora_rank,
+            self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
+            bias=False,
+        )
+        self.o_proj = nn.Linear(
+            self.num_heads * self.v_head_dim,
+            args.hidden_size,
+            bias=args.attention_bias,
+        )
+
+        self.skip_topk = args.indexer_types[layer_idx] == "shared"
+        self.indexer = None if self.skip_topk else Glm5NextIndexer(args)
+
+    def _expand_kv(self, k_pass: mx.array) -> tuple[mx.array, mx.array]:
+        b, l, _ = k_pass.shape
+        kv = self.kv_b_proj(k_pass).reshape(b, l, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
+        kv = kv.transpose(0, 2, 1, 3)  # (B, H, L, Dk + Dv)
+        k = kv[..., : self.qk_nope_head_dim]
+        v = kv[..., self.qk_nope_head_dim :]
+        return k, v
+
+    def __call__(
+        self,
+        hidden_states: mx.array,
+        cache: Glm5LayerCache | None = None,
+        prev_topk_indices: mx.array | None = None,
+    ) -> tuple[mx.array, mx.array | None]:
+        b, s, _ = hidden_states.shape
+        past_len = cache.offset if cache is not None else 0
+
+        q_resid = self.q_a_layernorm(self.q_a_proj(hidden_states))
+        q = self.q_b_proj(q_resid).reshape(b, s, self.num_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
+
+        kv_latent = self.kv_a_proj_with_mqa(hidden_states)
+        k_pass_new = self.kv_a_layernorm(kv_latent[..., : self.kv_lora_rank])
+
+        if cache is not None:
+            if cache[0] is not None:
+                k_pass = mx.concatenate([cache[0], k_pass_new], axis=1)
+            else:
+                k_pass = k_pass_new
+            cache[0] = k_pass
+            cache.offset += s
+        else:
+            k_pass = k_pass_new
+
+        if self.indexer is not None:
+            topk_indices = self.indexer(hidden_states, q_resid, past_len, cache)
+        else:
+            topk_indices = prev_topk_indices
+
+        total_len = k_pass.shape[1]
+
+        # Absorbed NoPE MLA decode fast path (s == 1):
+        # Absorbs W_UK into q and W_UV after attention so kv_b_proj is NEVER expanded
+        # over all L cached tokens — constant O(1) kv_b_proj cost regardless of context!
+        if s == 1 and self.qk_rope_head_dim == 0:
+            # kv_b_proj.weight: (H * (Dk + Dv), kv_lora_rank) -> split W_UK, W_UV
+            w_kv = self.kv_b_proj.weight.reshape(
+                self.num_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank
+            )
+            w_uk = w_kv[:, : self.qk_nope_head_dim, :]   # (H, Dk, R)
+            w_uv = w_kv[:, self.qk_nope_head_dim :, :]   # (H, Dv, R)
+
+            # q: (B, H, 1, Dk) -> q_abs: (B, H, 1, R)
+            q_abs = mx.matmul(q, w_uk[None, ...])
+
+            if topk_indices is not None and b == 1:
+                idx = topk_indices[0, 0]
+                valid = idx >= 0
+                safe_idx = mx.maximum(idx, 0)
+                c_sel = mx.take(k_pass, safe_idx, axis=1)[:, None, :, :]  # (1, 1, K_sel, R)
+                mask = mx.where(valid, 0.0, -1e9).astype(q_abs.dtype)[None, None, None, :]
+                ctx_latent = mx.fast.scaled_dot_product_attention(
+                    q_abs, c_sel, c_sel, scale=self.scale, mask=mask
+                )
+            else:
+                c_all = k_pass[:, None, :, :]  # (B, 1, L, R)
+                ctx_latent = mx.fast.scaled_dot_product_attention(
+                    q_abs, c_all, c_all, scale=self.scale
+                )
+
+            # ctx_latent: (B, H, 1, R) @ W_UV.T: (1, H, R, Dv) -> (B, H, 1, Dv)
+            out = mx.matmul(ctx_latent, w_uv.swapaxes(-1, -2)[None, ...])
+        else:
+            k, v = self._expand_kv(k_pass)
+            if topk_indices is not None:
+                q_pos = mx.arange(past_len, total_len, dtype=mx.int32)[:, None]
+                k_pos = mx.arange(total_len, dtype=mx.int32)[None, :]
+                causal = k_pos <= q_pos
+                sel = mx.zeros((b, s, total_len), dtype=mx.bool_)
+                safe_idx = mx.maximum(topk_indices, 0)
+                valid_idx = topk_indices >= 0
+                b_idx = mx.arange(b)[:, None, None]
+                s_idx = mx.arange(s)[None, :, None]
+                sel = sel.at[b_idx, s_idx, safe_idx].add(valid_idx)
+                allowed = (sel > 0) & causal[None, :, :]
+                mask = mx.where(allowed[:, None, :, :], 0.0, -1e9).astype(q.dtype)
+                out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
+            elif s > 1:
+                out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask="causal")
+            else:
+                out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale)
+
+        out = out.transpose(0, 2, 1, 3).reshape(b, s, self.num_heads * self.v_head_dim)
+        return self.o_proj(out), topk_indices
+
+
+# ---------------------------------------------------------------------------
+# Decoder Layer, Text Backbone, and Top-level Model
+# ---------------------------------------------------------------------------
+
+class Glm5NextDecoderLayer(nn.Module):
+    """Single GLM-5.3-Flash decoder block with mHC hyper-connections."""
+
+    def __init__(self, args: Glm5NextModelArgs, layer_idx: int):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.block_type = args.layer_types[layer_idx]
+        self.hc_mult = args.hc_mult
+        self.hc_sinkhorn_iters = args.hc_sinkhorn_iters
+        self.hc_eps = args.hc_eps
+        self.rms_norm_eps = args.rms_norm_eps
+
+        self.input_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self.post_attention_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+
+        if self.block_type == "linear_attention":
+            self.self_attn = Glm5NextLinearAttention(args, layer_idx)
+        else:
+            self.self_attn = Glm5NextAttention(args, layer_idx)
+
+        if args.mlp_layer_types[layer_idx] == "sparse":
+            self.mlp = Glm5NextMoE(args)
+        else:
+            self.mlp = Glm5NextMLP(args.hidden_size, args.intermediate_size, swiglu_limit=args.swiglu_limit)
+
+        # Flat mHC parameter names matching Mia-AiLab/GLM-5.3-Flash-EXL3 checkpoints directly
+        hc_dim = (2 + self.hc_mult) * self.hc_mult
+        self.hc_attn_fn = mx.zeros((hc_dim, self.hc_mult * args.hidden_size), dtype=mx.float16)
+        self.hc_attn_base = mx.zeros((hc_dim,), dtype=mx.float32)
+        self.hc_attn_scale = mx.ones((3,), dtype=mx.float32)
+
+        self.hc_ffn_fn = mx.zeros((hc_dim, self.hc_mult * args.hidden_size), dtype=mx.float16)
+        self.hc_ffn_base = mx.zeros((hc_dim,), dtype=mx.float32)
+        self.hc_ffn_scale = mx.ones((3,), dtype=mx.float32)
+
+    def __call__(
+        self,
+        hidden_streams: mx.array,
+        cache: Glm5LayerCache | None = None,
+        prev_topk_indices: mx.array | None = None,
+    ) -> tuple[mx.array, mx.array | None]:
+        # 1. Attention sub-block with fused mHC + RMSNorm
+        residual = hidden_streams
+        post, comb, h = mhc_fused_compute_rmsnorm_metal(
+            hidden_streams,
+            self.hc_attn_fn,
+            self.hc_attn_base,
+            self.hc_attn_scale,
+            self.input_layernorm.weight,
+            hc_mult=self.hc_mult,
+            sinkhorn_iters=self.hc_sinkhorn_iters,
+            hc_eps=self.hc_eps,
+            rms_norm_eps=self.rms_norm_eps,
+        )
+        topk_indices = None
+        if self.block_type == "linear_attention":
+            h = self.self_attn(h, cache=cache)
+        else:
+            h, topk_indices = self.self_attn(h, cache=cache, prev_topk_indices=prev_topk_indices)
+
+        # 2. Fused attn mHC apply + ffn mHC compute + post_attention_layernorm -> MLP/MoE
+        residual, post, comb, h = mhc_apply_and_next_rmsnorm_metal(
+            residual,
+            h,
+            post,
+            comb,
+            self.hc_ffn_fn,
+            self.hc_ffn_base,
+            self.hc_ffn_scale,
+            self.post_attention_layernorm.weight,
+            hc_mult=self.hc_mult,
+            sinkhorn_iters=self.hc_sinkhorn_iters,
+            hc_eps=self.hc_eps,
+            rms_norm_eps=self.rms_norm_eps,
+        )
+        h = self.mlp(h)
+        hidden_streams = _mhc_apply(residual, h, post, comb)
+
+        return hidden_streams, topk_indices
+
+
+class Glm5NextLanguageModel(nn.Module):
+    """Text backbone matching `model.language_model.*` checkpoint prefix."""
+
+    def __init__(self, args: Glm5NextModelArgs):
+        super().__init__()
+        self.args = args
+        self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
+        self.layers = [Glm5NextDecoderLayer(args, i) for i in range(args.num_hidden_layers)]
+        self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+
+    def __call__(
+        self,
+        inputs: mx.array,
+        cache: list[Glm5LayerCache] | None = None,
+    ) -> mx.array:
+        x = self.embed_tokens(inputs).astype(mx.float32)  # (B, S, D)
+        b, s, d = x.shape
+        # Expand into hc_mult fp32 residual streams: (B, S, hc_mult, D)
+        streams = mx.broadcast_to(x[:, :, None, :], (b, s, self.args.hc_mult, d))
+
+        if cache is None:
+            cache = [None] * len(self.layers)
+
+        if not self.layers:
+            h = mx.mean(streams, axis=2).astype(mx.float16)
+            return self.norm(h)
+
+        # Chain fused (mhc_apply + next mhc_compute + next RMSNorm) across ALL 90 mHC sites!
+        layer0 = self.layers[0]
+        post, comb, h = mhc_fused_compute_rmsnorm_metal(
+            streams,
+            layer0.hc_attn_fn,
+            layer0.hc_attn_base,
+            layer0.hc_attn_scale,
+            layer0.input_layernorm.weight,
+            hc_mult=layer0.hc_mult,
+            sinkhorn_iters=layer0.hc_sinkhorn_iters,
+            hc_eps=layer0.hc_eps,
+            rms_norm_eps=layer0.rms_norm_eps,
+        )
+        topk_indices = None
+        num_layers = len(self.layers)
+        for idx, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+            # Attention sub-block
+            if layer.block_type == "linear_attention":
+                h = layer.self_attn(h, cache=layer_cache)
+                topk_indices = None
+            else:
+                h, topk_indices = layer.self_attn(h, cache=layer_cache, prev_topk_indices=topk_indices)
+
+            # Transition: attn mhc_apply + ffn mhc_compute + post_attention_layernorm
+            streams, post, comb, h = mhc_apply_and_next_rmsnorm_metal(
+                streams,
+                h,
+                post,
+                comb,
+                layer.hc_ffn_fn,
+                layer.hc_ffn_base,
+                layer.hc_ffn_scale,
+                layer.post_attention_layernorm.weight,
+                hc_mult=layer.hc_mult,
+                sinkhorn_iters=layer.hc_sinkhorn_iters,
+                hc_eps=layer.hc_eps,
+                rms_norm_eps=layer.rms_norm_eps,
+            )
+
+            # MLP / MoE sub-block
+            h = layer.mlp(h)
+
+            if idx + 1 < num_layers:
+                next_layer = self.layers[idx + 1]
+                # Transition: ffn mhc_apply + next layer attn mhc_compute + next input_layernorm
+                streams, post, comb, h = mhc_apply_and_next_rmsnorm_metal(
+                    streams,
+                    h,
+                    post,
+                    comb,
+                    next_layer.hc_attn_fn,
+                    next_layer.hc_attn_base,
+                    next_layer.hc_attn_scale,
+                    next_layer.input_layernorm.weight,
+                    hc_mult=next_layer.hc_mult,
+                    sinkhorn_iters=next_layer.hc_sinkhorn_iters,
+                    hc_eps=next_layer.hc_eps,
+                    rms_norm_eps=next_layer.rms_norm_eps,
+                )
+            else:
+                streams = _mhc_apply(streams, h, post, comb)
+
+        # Unweighted mean collapse across mHC streams + final RMSNorm (cast to fp16 for EXL3 lm_head)
+        h = mx.mean(streams, axis=2).astype(mx.float16)
+        return self.norm(h)
+
+
+class _Glm5NextContainer(nn.Module):
+    """Matches `model.language_model.*` prefix used by multimodal Glm5Next checkpoints."""
+
+    def __init__(self, args: Glm5NextModelArgs):
+        super().__init__()
+        self.language_model = Glm5NextLanguageModel(args)
+
+
+class Glm5NextModel(nn.Module):
+    """Top-level mlx-lm compatible GLM-5.3-Flash model."""
+
+    def __init__(self, args: Glm5NextModelArgs):
+        super().__init__()
+        self.args = args
+        self.model_type = args.model_type
+        self.model = _Glm5NextContainer(args)
+        if not args.tie_word_embeddings:
+            self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
+
+    @property
+    def layers(self):
+        return self.model.language_model.layers
+
+    def make_cache(self) -> list[Glm5LayerCache]:
+        caches: list[Glm5LayerCache] = []
+        for ltype in self.args.layer_types:
+            if ltype == "linear_attention":
+                caches.append(Glm5LayerCache(size=2))  # [conv_state, recurrent_state]
+            else:
+                caches.append(Glm5LayerCache(size=3))  # [k_pass_latent, k_groups, tail]
+        return caches
+
+    def __call__(
+        self,
+        inputs: mx.array,
+        cache: list[Glm5LayerCache] | None = None,
+    ) -> mx.array:
+        out = self.model.language_model(inputs, cache=cache)
+        if self.args.tie_word_embeddings:
+            return self.model.language_model.embed_tokens.as_linear(out)
+        return self.lm_head(out)
+
+    def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
+        """Drop unused vision/MTP weights and align conv1d/flat key layouts."""
+        cleaned: dict[str, mx.array] = {}
+        for k, v in weights.items():
+            # Skip vision tower & MTP extra layers for text-only inference
+            if k.startswith("model.visual.") or ".layers.45." in k or ".shared_head." in k:
+                continue
+            # Support text-only checkpoints without `.language_model.` prefix
+            if k.startswith("model.layers.") or k in ("model.embed_tokens.weight", "model.norm.weight"):
+                k = "model.language_model." + k[len("model.") :]
+            # Normalize PyTorch Conv1d (C, 1, K) -> MLX Conv1d (C, K, 1)
+            if k.endswith(".conv1d.weight") and v.ndim == 3 and v.shape[1] == 1:
+                v = v.swapaxes(1, 2)
+            # Align bfloat16 weights and hc_*_fn projections to float16 for fast Metal GEMV
+            if v.dtype == mx.bfloat16 or k.endswith(("_attn_fn", "_ffn_fn")):
+                v = v.astype(mx.float16)
+            cleaned[k] = v
+        return cleaned

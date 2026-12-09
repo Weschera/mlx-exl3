@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mlx-exl3"
+version = "0.1.0"
+description = "Native Apple Silicon (MLX + custom Metal kernels) inference runtime and OpenAI-compatible server for ExLlamaV3 (EXL3) models."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+urls = { Homepage = "https://github.com/Weschera/mlx-exl3", Repository = "https://github.com/Weschera/mlx-exl3" }
+dependencies = [
+    "mlx>=0.24.0",
+    "mlx-lm>=0.22.0",
+    "numpy>=1.26.0",
+    "safetensors>=0.4.0",
+    "huggingface-hub>=0.25.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "pydantic>=2.9.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+mlx-exl3 = "mlx_exl3.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mlx_exl3"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
