@@ -2501,6 +2501,171 @@ def _get_moe_gate_up_swiglu_prehad_dedup_kernel(
     )
 
 
+@lru_cache(maxsize=64)
+def _get_moe_reconstruct_bm_kernel(bits: int, is_half: bool, cb: int):
+    """Reconstruct a chunk of block-major MoE experts `(E_c, n_blocks, k_tiles, 8, NW)` -> `(E_c, K, N)`."""
+    nw = 4 * (2 * bits + 1) if is_half else 8 * bits
+    is_half_str = "true" if is_half else "false"
+    source = f"""
+        constexpr int BITS = {bits};
+        constexpr bool IS_HALF = {is_half_str};
+        constexpr int CB = {cb};
+        constexpr uint NW = {nw}u;
+
+        uint lane = thread_position_in_threadgroup.x;
+        uint n_tile = threadgroup_position_in_grid.x;
+        uint k_tile = threadgroup_position_in_grid.y;
+        uint e_idx  = threadgroup_position_in_grid.z;
+        uint n_blocks = uint(trellis_shape[1]);
+        uint k_tiles  = uint(trellis_shape[2]);
+        uint n_block = n_tile >> 3;
+        uint sub_n   = n_tile & 7u;
+        uint out_n   = n_blocks * 128u;
+        uint in_k    = k_tiles * 16u;
+
+        Exl3LanePlan plan = make_lane_plan<BITS, IS_HALF>(lane);
+        const device uint32_t* ptr = trellis + (((e_idx * n_blocks + n_block) * k_tiles + k_tile) * 8u + sub_n) * NW;
+        uint32_t w[8];
+        exl3_extract_w8_dev<BITS, IS_HALF>(ptr, plan, w);
+
+        uint r0 = (lane & 3u) * 2u;
+        uint c0 = lane >> 2;
+        uint c1 = c0 + 8u;
+        uint base_e = e_idx * in_k * out_n;
+        uint col0 = n_tile * 16u + c0;
+        uint col1 = n_tile * 16u + c1;
+        uint k0 = k_tile * 16u + r0;
+
+        half2 d01 = exl3_decode_2<CB>(w[0], w[1]);
+        half2 d23 = exl3_decode_2<CB>(w[2], w[3]);
+        half2 d45 = exl3_decode_2<CB>(w[4], w[5]);
+        half2 d67 = exl3_decode_2<CB>(w[6], w[7]);
+
+        out[base_e + (k0 + 0u) * out_n + col0] = T(d01.x);
+        out[base_e + (k0 + 1u) * out_n + col0] = T(d01.y);
+        out[base_e + (k0 + 8u) * out_n + col0] = T(d23.x);
+        out[base_e + (k0 + 9u) * out_n + col0] = T(d23.y);
+        out[base_e + (k0 + 0u) * out_n + col1] = T(d45.x);
+        out[base_e + (k0 + 1u) * out_n + col1] = T(d45.y);
+        out[base_e + (k0 + 8u) * out_n + col1] = T(d67.x);
+        out[base_e + (k0 + 9u) * out_n + col1] = T(d67.y);
+    """
+    return mx.fast.metal_kernel(
+        name=f"exl3_moe_recon_bm_b{bits}_h{int(is_half)}_cb{cb}",
+        input_names=["trellis"],
+        output_names=["out"],
+        header=_EXL3_METAL_HEADER,
+        source=source,
+    )
+
+
+def exl3_moe_prefill_gather_mm(
+    x: mx.array,
+    trellis_g: mx.array,
+    suh_g: mx.array,
+    svh_g: mx.array,
+    trellis_u: mx.array,
+    suh_u: mx.array,
+    svh_u: mx.array,
+    trellis_d: mx.array,
+    suh_d: mx.array,
+    svh_d: mx.array,
+    indices: mx.array,
+    *,
+    codebook_gu: Codebook = Codebook.MUL1,
+    codebook_d: Codebook = Codebook.MUL1,
+    swiglu_limit: float = 10.0,
+    down_bias: mx.array | None = None,
+    expert_chunk: int = 16,
+) -> mx.array:
+    """Fast chunked-reconstruct + mx.gather_mm prefill for block-major EXL3 MoE (`S >= 256`)."""
+    import numpy as np
+
+    num_experts, n_blocks_gu, k_tiles_gu, _, w_gu = trellis_g.shape
+    _, n_blocks_d, k_tiles_d, _, w_d = trellis_d.shape
+    in_k = k_tiles_gu * 16
+    inter_n = n_blocks_gu * 128
+    out_k = n_blocks_d * 128
+    dtype = x.dtype
+
+    spec_gu = bitrate_from_trellis_width(w_gu)
+    spec_d = bitrate_from_trellis_width(w_d)
+    rk_gu = _get_moe_reconstruct_bm_kernel(spec_gu.bits, spec_gu.is_half, int(codebook_gu))
+    rk_d = _get_moe_reconstruct_bm_kernel(spec_d.bits, spec_d.is_half, int(codebook_d))
+
+    idx1d = mx.contiguous(indices.reshape(-1).astype(mx.uint32))
+    order = mx.argsort(idx1d)
+    sorted_e = idx1d[order]
+
+    xh_g, xh_u = hadamard_128_dual_broadcast_indexed(x, suh_g, suh_u, indices)
+    xh_g_s = xh_g[order]
+    xh_u_s = xh_u[order]
+
+    mx.eval(sorted_e)
+    se_np = np.array(sorted_e)
+    ec = max(1, int(expert_chunk))
+    bounds = np.searchsorted(se_np, np.arange(0, num_experts + ec, ec))
+
+    outs_sorted: list[mx.array] = []
+    for ci in range(0, num_experts, ec):
+        bi = ci // ec
+        lo, hi = int(bounds[bi]), int(bounds[bi + 1])
+        if lo == hi:
+            continue
+        ce = min(ec, num_experts - ci)
+        loc_idx = sorted_e[lo:hi] - ci
+        e_slice = sorted_e[lo:hi]
+
+        (wg,) = rk_gu(
+            inputs=[mx.contiguous(trellis_g[ci : ci + ce]).view(mx.uint32)],
+            template=[("T", dtype)],
+            grid=((inter_n // 16) * 32, k_tiles_gu, ce),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(ce, in_k, inter_n)],
+            output_dtypes=[dtype],
+        )
+        g_h = mx.gather_mm(xh_g_s[lo:hi, None, :], wg, rhs_indices=loc_idx, sorted_indices=True).squeeze(1)
+        del wg
+        (wu,) = rk_gu(
+            inputs=[mx.contiguous(trellis_u[ci : ci + ce]).view(mx.uint32)],
+            template=[("T", dtype)],
+            grid=((inter_n // 16) * 32, k_tiles_gu, ce),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(ce, in_k, inter_n)],
+            output_dtypes=[dtype],
+        )
+        u_h = mx.gather_mm(xh_u_s[lo:hi, None, :], wu, rhs_indices=loc_idx, sorted_indices=True).squeeze(1)
+        del wu
+
+        g_out = hadamard_128(g_h) * svh_g[e_slice]
+        u_out = hadamard_128(u_h) * svh_u[e_slice]
+        if swiglu_limit > 0.0:
+            lim = mx.array(swiglu_limit, dtype=dtype)
+            g_out = mx.minimum(g_out, lim)
+            u_out = mx.clip(u_out, -lim, lim)
+        act = (g_out * mx.sigmoid(g_out.astype(mx.float32)).astype(dtype)) * u_out
+        act_h = hadamard_128(act * suh_d[e_slice])
+
+        (wd,) = rk_d(
+            inputs=[mx.contiguous(trellis_d[ci : ci + ce]).view(mx.uint32)],
+            template=[("T", dtype)],
+            grid=((out_k // 16) * 32, k_tiles_d, ce),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(ce, inter_n, out_k)],
+            output_dtypes=[dtype],
+        )
+        y_h = mx.gather_mm(act_h[:, None, :], wd, rhs_indices=loc_idx, sorted_indices=True).squeeze(1)
+        del wd
+        y_c = hadamard_128(y_h) * svh_d[e_slice]
+        if down_bias is not None:
+            y_c = y_c + down_bias[e_slice]
+        outs_sorted.append(y_c)
+
+    y_sorted = mx.concatenate(outs_sorted, axis=0)
+    inv_order = mx.argsort(order)
+    return y_sorted[inv_order]
+
+
 def exl3_moe_gate_up_swiglu_prehad(
     xh_gate: mx.array,
     xh_up: mx.array,

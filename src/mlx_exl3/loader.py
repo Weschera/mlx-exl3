@@ -838,7 +838,47 @@ def load_exl3_model(
 
     model.eval()
     tokenizer = tokenizer_utils.load(model_path)
+    _sync_eos_token_ids(tokenizer, model_path, config)
     return model, tokenizer, info
+
+
+def _sync_eos_token_ids(tokenizer: Any, model_path: Path, config: dict[str, Any]) -> None:
+    """Register all stop/EOS token IDs from generation_config.json and config.json.
+
+    Models like GLM-5.3-Flash use multiple stop tokens (e.g. `<|endoftext|>`,
+    `<|user|>`, `<|observation|>`) that mlx_lm's tokenizer loader may omit when
+    they are declared only in `generation_config.json` or `text_config.eos_token_id`.
+    """
+    extra_ids: set[int] = set()
+    for src in (config, config.get("text_config") or {}):
+        val = src.get("eos_token_id")
+        if isinstance(val, int):
+            extra_ids.add(val)
+        elif isinstance(val, list):
+            extra_ids.update(int(x) for x in val if isinstance(x, int))
+
+    gen_cfg_path = model_path / "generation_config.json"
+    if gen_cfg_path.exists():
+        try:
+            gen_cfg = json.loads(gen_cfg_path.read_text())
+            val = gen_cfg.get("eos_token_id")
+            if isinstance(val, int):
+                extra_ids.add(val)
+            elif isinstance(val, list):
+                extra_ids.update(int(x) for x in val if isinstance(x, int))
+        except Exception:
+            pass
+
+    if not extra_ids:
+        return
+    if hasattr(tokenizer, "add_eos_token"):
+        for tid in sorted(extra_ids):
+            try:
+                tokenizer.add_eos_token(tid)
+            except Exception:
+                pass
+    if hasattr(tokenizer, "eos_token_ids") and isinstance(tokenizer.eos_token_ids, set):
+        tokenizer.eos_token_ids.update(extra_ids)
 
 
 def warmup_model(model: nn.Module) -> None:

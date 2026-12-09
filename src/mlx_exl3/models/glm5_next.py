@@ -35,6 +35,7 @@ from ..kernels import (
     exl3_gemv_post_had,
     exl3_moe_gate_up_swiglu_prehad,
     exl3_moe_gemv_post_had,
+    exl3_moe_prefill_gather_mm,
     hadamard_128_dual,
     hadamard_128_dual_broadcast_indexed,
     moe_build_dedup_plan,
@@ -446,6 +447,29 @@ class Glm5NextSwitchMLP(nn.Module):
             n_tok = 1
             for d_b in orig_batch:
                 n_tok *= d_b
+            down_bias = self.down_proj["bias"] if "bias" in self.down_proj else None
+            # Large-batch prefill fast path: chunked expert reconstruction + Metal Steel gather_mm
+            if n_tok >= 256:
+                y = exl3_moe_prefill_gather_mm(
+                    x,
+                    self.gate_proj["trellis"],
+                    self.gate_proj["suh"],
+                    self.gate_proj["svh"],
+                    self.up_proj["trellis"],
+                    self.up_proj["suh"],
+                    self.up_proj["svh"],
+                    self.down_proj["trellis"],
+                    self.down_proj["suh"],
+                    self.down_proj["svh"],
+                    indices,
+                    codebook_gu=self.gate_proj.codebook,
+                    codebook_d=self.down_proj.codebook,
+                    swiglu_limit=self.swiglu_limit,
+                    down_bias=down_bias,
+                    expert_chunk=16,
+                )
+                return y.reshape(*orig_batch, top_k, self.down_proj.output_dims)
+
             use_dedup = (
                 n_tok * top_k <= 32
                 and (
@@ -470,7 +494,6 @@ class Glm5NextSwitchMLP(nn.Module):
                 swiglu_limit=self.swiglu_limit,
                 dedup_plan=dedup_plan,
             )
-            down_bias = self.down_proj["bias"] if "bias" in self.down_proj else None
             y = exl3_moe_gemv_post_had(
                 act_h,
                 self.down_proj["trellis"],
@@ -978,7 +1001,7 @@ class Glm5NextAttention(nn.Module):
         # Absorbed NoPE MLA decode / MTP verify fast path (s <= 8):
         # Absorbs W_UK into q and W_UV after attention so kv_b_proj is NEVER expanded
         # over all L cached tokens — constant O(s) kv_b_proj cost regardless of context!
-        if (s == 1 or (s <= 8 and topk_indices is None)) and self.qk_rope_head_dim == 0:
+        if (s == 1 or (s <= 8 and (topk_indices is None or b == 1))) and self.qk_rope_head_dim == 0:
             # kv_b_proj.weight: (H * (Dk + Dv), kv_lora_rank) -> split W_UK, W_UV
             w_kv = self.kv_b_proj.weight.reshape(
                 self.num_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank
@@ -990,14 +1013,29 @@ class Glm5NextAttention(nn.Module):
             q_abs = mx.matmul(q, w_uk[None, ...])
 
             if topk_indices is not None and b == 1:
-                idx = topk_indices[0, 0]
-                valid = idx >= 0
-                safe_idx = mx.maximum(idx, 0)
-                c_sel = mx.take(k_pass, safe_idx, axis=1)[:, None, :, :]  # (1, 1, K_sel, R)
-                mask = mx.where(valid, 0.0, -1e9).astype(q_abs.dtype)[None, None, None, :]
-                ctx_latent = mx.fast.scaled_dot_product_attention(
-                    q_abs, c_sel, c_sel, scale=self.scale, mask=mask
-                )
+                if s == 1:
+                    idx = topk_indices[0, 0]
+                    valid = idx >= 0
+                    safe_idx = mx.maximum(idx, 0)
+                    c_sel = mx.take(k_pass, safe_idx, axis=1)[:, None, :, :]  # (1, 1, K_sel, R)
+                    mask = mx.where(valid, 0.0, -1e9).astype(q_abs.dtype)[None, None, None, :]
+                    ctx_latent = mx.fast.scaled_dot_product_attention(
+                        q_abs, c_sel, c_sel, scale=self.scale, mask=mask
+                    )
+                else:
+                    parts = []
+                    for ti in range(s):
+                        idx = topk_indices[0, ti]
+                        valid = idx >= 0
+                        safe_idx = mx.maximum(idx, 0)
+                        c_sel = mx.take(k_pass, safe_idx, axis=1)[:, None, :, :]
+                        mask = mx.where(valid, 0.0, -1e9).astype(q_abs.dtype)[None, None, None, :]
+                        parts.append(
+                            mx.fast.scaled_dot_product_attention(
+                                q_abs[:, :, ti : ti + 1, :], c_sel, c_sel, scale=self.scale, mask=mask
+                            )
+                        )
+                    ctx_latent = mx.concatenate(parts, axis=2)
             else:
                 c_all = k_pass[:, None, :, :]  # (B, 1, L, R)
                 ctx_latent = mx.fast.scaled_dot_product_attention(

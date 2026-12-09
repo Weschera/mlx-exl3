@@ -18,7 +18,7 @@ distributions to standard M=1 autoregressive decoding.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import time
 from typing import Any, Iterator
 
@@ -26,6 +26,22 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.cache import make_prompt_cache
 import numpy as np
+
+
+@dataclass
+class PrefixCacheState:
+    """Reusable exact-prefix KV/KDA + MTP cache state across multi-turn requests."""
+
+    tokens: list[int] = field(default_factory=list)
+    caches: list[Any] | None = None
+    mtp_cache: Any | None = None
+    mtp_last_next_tok: int | None = None
+
+    def clear(self) -> None:
+        self.tokens = []
+        self.caches = None
+        self.mtp_cache = None
+        self.mtp_last_next_tok = None
 
 
 @dataclass
@@ -74,12 +90,28 @@ def _can_rollback_caches(caches: list[Any]) -> bool:
 
 
 def _logits_to_probs_np(logits_1d: mx.array, temp: float, top_p: float) -> np.ndarray:
-    """Convert 1D logits `(V,)` to a float32 probability vector with temperature + top-p."""
+    """Convert 1D logits `(V,)` to a float32 probability vector with fast temperature + top-p."""
     scaled = logits_1d.astype(mx.float32) / float(temp)
     probs = mx.softmax(scaled, axis=-1)
     mx.eval(probs)
     p = np.array(probs, dtype=np.float32)
     if 0.0 < top_p < 1.0:
+        # Fast O(V) top-256 partition handles >99.9% of cases without an expensive O(V log V) full sort
+        k_fast = min(256, len(p) - 1)
+        if k_fast > 0:
+            part_idx = np.argpartition(-p, k_fast)[: k_fast + 1]
+            part_vals = p[part_idx]
+            if float(part_vals.sum()) >= top_p:
+                sub_order = np.argsort(-part_vals)
+                sorted_idx = part_idx[sub_order]
+                sorted_p = part_vals[sub_order]
+                csum = np.cumsum(sorted_p)
+                keep = csum - sorted_p < top_p
+                keep[0] = True
+                filtered = np.zeros_like(p)
+                filtered[sorted_idx[keep]] = sorted_p[keep]
+                total = float(filtered.sum())
+                return (filtered / total) if total > 0.0 else p
         order = np.argsort(-p)
         sorted_p = p[order]
         csum = np.cumsum(sorted_p)
@@ -93,9 +125,18 @@ def _logits_to_probs_np(logits_1d: mx.array, temp: float, top_p: float) -> np.nd
     return p
 
 
-def _sample_from_probs(probs: np.ndarray, rng: np.random.Generator) -> int:
+def _sample_from_probs(
+    probs: np.ndarray,
+    rng: np.random.Generator,
+    fallback: np.ndarray | None = None,
+) -> int:
     total = float(probs.sum())
     if total <= 0.0 or not np.isfinite(total):
+        if fallback is not None:
+            fb_total = float(fallback.sum())
+            if fb_total > 0.0 and np.isfinite(fb_total):
+                return int(rng.choice(len(fallback), p=fallback / fb_total))
+            return int(np.argmax(fallback))
         return int(np.argmax(probs))
     p = probs / total
     return int(rng.choice(len(p), p=p))
@@ -386,7 +427,7 @@ def _verify_draft(
             else:
                 residual = p_t.copy()
                 residual[d_i] = 0.0
-                return accepted, _sample_from_probs(residual, rng)
+                return accepted, _sample_from_probs(residual, rng, fallback=p_t)
         else:
             q_i = draft_probs[i]
             denom = max(float(q_i[d_i]), 1e-12)
@@ -395,7 +436,7 @@ def _verify_draft(
                 accepted.append(d_i)
             else:
                 residual = np.maximum(p_t - q_i, 0.0)
-                return accepted, _sample_from_probs(residual, rng)
+                return accepted, _sample_from_probs(residual, rng, fallback=p_t)
 
     # All K draft tokens accepted -> sample bonus token from verify_logits[k]
     p_bonus = _logits_to_probs_np(verify_logits[k], temp, top_p)
@@ -441,6 +482,7 @@ def stream_generate_speculative(
     num_draft_tokens: int = 3,
     draft_model: nn.Module | None = None,
     seed: int | None = None,
+    prefix_cache: PrefixCacheState | None = None,
 ) -> Iterator[SpeculativeResponse]:
     """Stream tokens using lossless speculative decoding with Multi-Row EXL3 Metal GEMV."""
     resolved_mode = resolve_speculative_mode(model, mode=mode, draft_model=draft_model)
@@ -461,7 +503,43 @@ def stream_generate_speculative(
     if not prompt_tokens:
         raise ValueError("Prompt must contain at least one token")
 
-    caches = make_prompt_cache(model)
+    use_mtp = resolved_mode == "mtp"
+    prompt_len = len(prompt_tokens)
+    reused_prefix = 0
+    mtp_drafter: MtpDrafter | None = None
+
+    if prefix_cache is not None and prefix_cache.caches is not None:
+        n_cached = len(prefix_cache.tokens)
+        can_reuse = (
+            n_cached > 0
+            and prompt_len > n_cached
+            and prompt_tokens[:n_cached] == prefix_cache.tokens
+            and (
+                not use_mtp
+                or (
+                    prefix_cache.mtp_cache is not None
+                    and prefix_cache.mtp_last_next_tok == prompt_tokens[n_cached]
+                )
+            )
+        )
+        if can_reuse:
+            caches = prefix_cache.caches
+            if use_mtp:
+                mtp_drafter = MtpDrafter(model)
+                mtp_drafter.mtp_cache = prefix_cache.mtp_cache
+            reused_prefix = n_cached
+            prefix_cache.clear()
+        else:
+            prefix_cache.clear()
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+            caches = make_prompt_cache(model)
+    else:
+        caches = make_prompt_cache(model)
+
+    if use_mtp and mtp_drafter is None:
+        mtp_drafter = MtpDrafter(model)
+
     if not _can_rollback_caches(caches):
         raise ValueError(
             f"Model '{type(model).__name__}' cache does not support speculative rollback"
@@ -480,50 +558,81 @@ def stream_generate_speculative(
     if hasattr(mx, "reset_peak_memory"):
         mx.reset_peak_memory()
 
-    # 1. Prefill
+    # 1. Chunked Prefill (reuses exact prefix cache when available; keeps memory bounded on long context)
     t_pre_start = time.perf_counter()
-    prompt_arr = mx.array([prompt_tokens], dtype=mx.int32)
-    use_mtp = resolved_mode == "mtp"
     is_greedy = temp <= 0.0
-    if use_mtp:
-        logits, prefill_hidden = model.forward_with_hidden(prompt_arr, cache=caches)
-        last_logits = logits[0, -1, :]
-        if is_greedy:
-            first_arr = mx.argmax(last_logits, axis=-1)
-            mx.eval(first_arr, prefill_hidden)
-            first_token = int(first_arr.item())
+    prefill_step_size = 1024
+
+    pos = reused_prefix
+    while pos < prompt_len:
+        end = min(pos + prefill_step_size, prompt_len)
+        chunk_ids = prompt_tokens[pos:end]
+        chunk_arr = mx.array([chunk_ids], dtype=mx.int32)
+        is_final_chunk = end == prompt_len
+        if use_mtp:
+            assert mtp_drafter is not None
+            if is_final_chunk:
+                logits, chunk_hidden = model.forward_with_hidden(chunk_arr, cache=caches)
+                last_logits = logits[0, -1, :]
+                if is_greedy:
+                    first_arr = mx.argmax(last_logits, axis=-1)
+                    mx.eval(first_arr, chunk_hidden)
+                    first_token = int(first_arr.item())
+                else:
+                    mx.eval(last_logits, chunk_hidden)
+                    first_token = _sample_single(last_logits, temp, top_p, rng)
+                mtp_next_ids = prompt_tokens[pos + 1 : end] + [first_token]
+                # Feed final chunk hidden + next tokens into MTP cache
+                next_arr = mx.array([mtp_next_ids], dtype=mx.int32)
+                m_logits, mtp_h = model.mtp_step(
+                    chunk_hidden, next_arr, mtp_cache=mtp_drafter.mtp_cache, last_only=True
+                )
+                mtp_drafter._pending_h = mtp_h[:, -1:, :]
+                if is_greedy:
+                    d0_arr = mx.argmax(m_logits[0, -1, :], axis=-1)
+                    mx.eval(d0_arr, mtp_drafter._pending_h)
+                    mtp_drafter._pending_d0_greedy = int(d0_arr.item())
+                    mtp_drafter._pending_d0_logits = None
+                else:
+                    mtp_drafter._pending_d0_logits = m_logits[0, -1, :]
+                    mtp_drafter._pending_d0_greedy = None
+                    mx.eval(mtp_drafter._pending_d0_logits, mtp_drafter._pending_h)
+            else:
+                # Intermediate chunk: advance both main cache and MTP cache without lm_head!
+                chunk_hidden = model.model.language_model(chunk_arr, cache=caches)
+                mtp_next_ids = prompt_tokens[pos + 1 : end + 1]
+                next_embeds = model.model.language_model.embed_tokens(
+                    mx.array([mtp_next_ids], dtype=mx.int32)
+                ).astype(chunk_hidden.dtype)
+                _mh, _mn = model.mtp(chunk_hidden, next_embeds, cache=mtp_drafter.mtp_cache)
+                mx.eval(chunk_hidden, _mn)
         else:
-            mx.eval(last_logits, prefill_hidden)
-            first_token = _sample_single(last_logits, temp, top_p, rng)
-    else:
-        logits = model(prompt_arr, cache=caches)
-        last_logits = logits[0, -1, :]
-        if is_greedy:
-            first_arr = mx.argmax(last_logits, axis=-1)
-            mx.eval(first_arr)
-            first_token = int(first_arr.item())
-        else:
-            mx.eval(last_logits)
-            first_token = _sample_single(last_logits, temp, top_p, rng)
-        prefill_hidden = None
+            if is_final_chunk:
+                logits = model(chunk_arr, cache=caches)
+                last_logits = logits[0, -1, :]
+                if is_greedy:
+                    first_arr = mx.argmax(last_logits, axis=-1)
+                    mx.eval(first_arr)
+                    first_token = int(first_arr.item())
+                else:
+                    mx.eval(last_logits)
+                    first_token = _sample_single(last_logits, temp, top_p, rng)
+            else:
+                _h = model.model.language_model(chunk_arr, cache=caches) if hasattr(model, "model") and hasattr(model.model, "language_model") else model(chunk_arr, cache=caches)
+                mx.eval(_h)
+        pos = end
 
     t_pre_end = time.perf_counter()
-    prompt_len = len(prompt_tokens)
     prompt_tps = prompt_len / max(t_pre_end - t_pre_start, 1e-6)
 
-    # 2. Initialize drafter
+    # 2. Initialize non-MTP drafters (MTP drafter was already synced during chunked prefill)
     ngram_drafter: NgramDrafter | None = None
-    mtp_drafter: MtpDrafter | None = None
     ext_drafter: DraftModelDrafter | None = None
 
     if resolved_mode == "ngram":
         ngram_drafter = NgramDrafter()
         ngram_drafter.seed(prompt_tokens)
         ngram_drafter.append([first_token])
-    elif resolved_mode == "mtp":
-        assert prefill_hidden is not None
-        mtp_drafter = MtpDrafter(model)
-        mtp_drafter.init_from_prefill(prompt_tokens, prefill_hidden, first_token, greedy=is_greedy)
     elif resolved_mode == "draft":
         assert draft_model is not None
         ext_drafter = DraftModelDrafter(draft_model)
@@ -531,6 +640,16 @@ def stream_generate_speculative(
 
     def _peak_gb() -> float:
         return (mx.get_peak_memory() / 1e9) if hasattr(mx, "get_peak_memory") else 0.0
+
+    def _save_prefix_state(next_tok_for_mtp: int) -> None:
+        if prefix_cache is None:
+            return
+        prefix_cache.tokens = list(cached_tokens_so_far)
+        prefix_cache.caches = caches
+        prefix_cache.mtp_cache = mtp_drafter.mtp_cache if mtp_drafter is not None else None
+        prefix_cache.mtp_last_next_tok = int(next_tok_for_mtp)
+
+    cached_tokens_so_far: list[int] = list(prompt_tokens)
 
     # Emit first token (sampled from prefill)
     gen_start = time.perf_counter()
@@ -540,6 +659,7 @@ def stream_generate_speculative(
 
     if first_token in eos_ids:
         detokenizer.finalize()
+        _save_prefix_state(first_token)
         yield SpeculativeResponse(
             text=detokenizer.last_segment,
             token=first_token,
@@ -558,6 +678,7 @@ def stream_generate_speculative(
     is_last = gen_count >= max_tokens
     if is_last:
         detokenizer.finalize()
+        _save_prefix_state(first_token)
     yield SpeculativeResponse(
         text=detokenizer.last_segment,
         token=first_token,
@@ -605,6 +726,7 @@ def stream_generate_speculative(
 
             next_token = _sample_single(l1d, temp, top_p, rng)
             emitted = [next_token]
+            cached_tokens_so_far.append(last_token)
             if ngram_drafter is not None:
                 ngram_drafter.append(emitted)
             elif mtp_drafter is not None and h_step is not None:
@@ -653,11 +775,21 @@ def stream_generate_speculative(
                     top_p=top_p,
                     rng=rng,
                 )
+            # If an accepted draft token is already EOS, truncate before commit so we never
+            # commit post-EOS bonus tokens and always preserve an exact multi-turn prefix cache!
+            for eos_i, acc_tok in enumerate(accepted):
+                if acc_tok in eos_ids:
+                    accepted = accepted[:eos_i]
+                    next_token = acc_tok
+                    break
+
             accepted_total += len(accepted)
             keep_steps = len(accepted) + 1
             commit_verify(caches, keep_steps=keep_steps, total_steps=k + 1)
 
             emitted = accepted + [next_token]
+            cached_tokens_so_far.append(last_token)
+            cached_tokens_so_far.extend(accepted)
             if ngram_drafter is not None:
                 ngram_drafter.append(emitted)
             elif mtp_drafter is not None and v_hidden is not None:
@@ -666,11 +798,14 @@ def stream_generate_speculative(
                 ext_drafter.on_verified(k, accepted, next_token)
 
         # Stream emitted tokens, stopping cleanly on EOS or max_tokens
-        for tok in emitted:
+        for e_idx, tok in enumerate(emitted):
             gen_count += 1
             elapsed = max(time.perf_counter() - gen_start, 1e-6)
+            at_step_end = e_idx == len(emitted) - 1
             if tok in eos_ids:
                 detokenizer.finalize()
+                if at_step_end:
+                    _save_prefix_state(tok)
                 yield SpeculativeResponse(
                     text=detokenizer.last_segment,
                     token=tok,
@@ -689,6 +824,8 @@ def stream_generate_speculative(
             done = gen_count >= max_tokens
             if done:
                 detokenizer.finalize()
+                if at_step_end:
+                    _save_prefix_state(tok)
             yield SpeculativeResponse(
                 text=detokenizer.last_segment,
                 token=tok,

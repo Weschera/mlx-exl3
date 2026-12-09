@@ -685,6 +685,84 @@ def test_moe_dedup_multirow_exact_parity(rows: int, bpw: float, cb: Codebook):
     assert y_err <= 2e-3, f"MoE dedup down M={rows} {bpw}bpw err={y_err}"
 
 
+def test_moe_prefill_gather_mm_parity():
+    """Chunked reconstruct + mx.gather_mm MoE prefill must match fused GEMV path."""
+    from mlx_exl3.kernels import (
+        exl3_moe_gate_up_swiglu_prehad,
+        exl3_moe_gemv_post_had,
+        exl3_moe_prefill_gather_mm,
+        hadamard_128_dual_broadcast_indexed,
+    )
+
+    rng = np.random.default_rng(12345)
+    n_exp, in_f, inter_f, top_k, n_tok = 8, 256, 256, 2, 16
+    spec = parse_bitrate(2.5)
+
+    def _make_sw(k_dim, n_dim):
+        raw = mx.array(
+            rng.integers(-32768, 32768, size=(n_exp, k_dim // 16, n_dim // 16, spec.packed_u16), dtype=np.int16)
+        )
+        e, k_t, n_t, w_t = raw.shape
+        t_bm = mx.contiguous(raw.reshape(e, k_t, n_t // 8, 8, w_t).transpose(0, 2, 1, 3, 4))
+        suh = mx.array((rng.choice([-1.0, 1.0], size=(n_exp, k_dim)) * 0.08).astype(np.float16))
+        svh = mx.array((rng.choice([-1.0, 1.0], size=(n_exp, n_dim)) * 0.08).astype(np.float16))
+        return t_bm, suh, svh
+
+    tg, suh_g, svh_g = _make_sw(in_f, inter_f)
+    tu, suh_u, svh_u = _make_sw(in_f, inter_f)
+    td, suh_d, svh_d = _make_sw(inter_f, in_f)
+    indices = mx.array(rng.integers(0, n_exp, size=(n_tok, top_k)), dtype=mx.int32)
+    x = mx.array((rng.standard_normal((n_tok, in_f)) * 0.25).astype(np.float16))
+
+    xh_g, xh_u = hadamard_128_dual_broadcast_indexed(x, suh_g, suh_u, indices)
+    mid = exl3_moe_gate_up_swiglu_prehad(xh_g, xh_u, tg, svh_g, tu, svh_u, suh_d, indices, codebook=Codebook.MUL1)
+    y_ref = exl3_moe_gemv_post_had(mid, td, svh_d, indices, codebook=Codebook.MUL1, block_major=True)
+    y_gm = exl3_moe_prefill_gather_mm(
+        x, tg, suh_g, svh_g, tu, suh_u, svh_u, td, suh_d, svh_d, indices,
+        codebook_gu=Codebook.MUL1, codebook_d=Codebook.MUL1, swiglu_limit=10.0, expert_chunk=3,
+    )
+    mx.eval(y_ref, y_gm)
+    max_err = float(mx.max(mx.abs(y_ref.astype(mx.float32) - y_gm.astype(mx.float32))).item())
+    assert max_err <= 2e-3, f"MoE gather_mm prefill max_err={max_err}"
+
+
+@pytest.mark.parametrize("mode", ["mtp", "ngram"])
+def test_multiturn_prefix_cache_exact_parity(tmp_path: Path, mode: str):
+    """Multi-turn PrefixCacheState reuse must match fresh prefill token-for-token."""
+    from mlx_exl3.speculative import PrefixCacheState
+
+    model_dir, config = _build_synthetic_glm5_mtp_checkpoint(tmp_path, include_mtp=True, seed=606)
+    model = _load_synthetic_model(model_dir, config)
+    tok = _DummyTokenizer(eos_token_id=9999)
+
+    p1 = [4, 7, 11, 15, 19, 23]
+    pcache = PrefixCacheState()
+    t1_resps = list(
+        stream_generate_speculative(
+            model, tok, p1, max_tokens=6, temp=0.0, mode=mode, num_draft_tokens=1, prefix_cache=pcache
+        )
+    )
+    t1_tokens = [r.token for r in t1_resps]
+    assert pcache.caches is not None
+    assert len(pcache.tokens) == len(p1) + len(t1_tokens) - 1
+
+    # Turn 2 extends exact Turn 1 prefix + generated tokens + new tool-result tokens
+    p2 = p1 + t1_tokens + [31, 37, 41, 43]
+    t2_cached = [
+        r.token
+        for r in stream_generate_speculative(
+            model, tok, p2, max_tokens=8, temp=0.0, mode=mode, num_draft_tokens=1, prefix_cache=pcache
+        )
+    ]
+    t2_fresh = [
+        r.token
+        for r in stream_generate_speculative(
+            model, tok, p2, max_tokens=8, temp=0.0, mode=mode, num_draft_tokens=1, prefix_cache=None
+        )
+    ]
+    assert t2_cached == t2_fresh
+
+
 def test_sidecar_mtp_path_loading(tmp_path: Path):
     """Sidecar `--mtp-path` loads layers.<N> MTP weights onto a base checkpoint that stripped them."""
     base_dir = tmp_path / "base"
