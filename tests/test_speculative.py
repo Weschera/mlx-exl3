@@ -629,6 +629,62 @@ def test_multirow_dense_gate_up_swiglu_prehad_parity(rows: int, bpw: float, cb: 
     assert max_err <= 2e-3, f"Multi-row dense GU M={rows} {bpw}bpw max_err={max_err}"
 
 
+@pytest.mark.parametrize("rows", [2, 3, 4])
+@pytest.mark.parametrize("bpw,cb", [(2.5, Codebook.MUL1), (4.0, Codebook.MCG)])
+def test_moe_dedup_multirow_exact_parity(rows: int, bpw: float, cb: Codebook):
+    """Expert-deduplicated Multi-Row MoE (gate+up+SwiGLU+preHad + down) must match non-dedup exactly."""
+    from mlx_exl3.kernels import (
+        exl3_moe_gate_up_swiglu_prehad,
+        exl3_moe_gemv_post_had,
+        hadamard_128_dual_broadcast_indexed,
+        moe_build_dedup_plan,
+    )
+
+    rng = np.random.default_rng(909 + rows)
+    n_exp, in_f, inter_f, top_k = 12, 256, 256, 4
+    spec = parse_bitrate(bpw)
+
+    def _make_sw(k_dim, n_dim):
+        raw = mx.array(
+            rng.integers(-32768, 32768, size=(n_exp, k_dim // 16, n_dim // 16, spec.packed_u16), dtype=np.int16)
+        )
+        e, k_t, n_t, w_t = raw.shape
+        t_bm = mx.contiguous(raw.reshape(e, k_t, n_t // 8, 8, w_t).transpose(0, 2, 1, 3, 4))
+        suh = mx.array((rng.choice([-1.0, 1.0], size=(n_exp, k_dim)) * 0.08).astype(np.float16))
+        svh = mx.array((rng.choice([-1.0, 1.0], size=(n_exp, n_dim)) * 0.08).astype(np.float16))
+        return t_bm, suh, svh
+
+    tg, suh_g, svh_g = _make_sw(in_f, inter_f)
+    tu, suh_u, svh_u = _make_sw(in_f, inter_f)
+    td, suh_d, svh_d = _make_sw(inter_f, in_f)
+
+    # Deliberately create heavy & partial expert overlap across rows (0, 1, 2, 3)
+    idx_rows = [
+        [0, 1, 2, 3],
+        [0, 1, 4, 5],
+        [0, 4, 6, 7],
+        [0, 1, 6, 8],
+    ][:rows]
+    indices = mx.array(idx_rows, dtype=mx.int32)
+    x = mx.array((rng.standard_normal((rows, in_f)) * 0.25).astype(np.float16))
+
+    xh_g, xh_u = hadamard_128_dual_broadcast_indexed(x, suh_g, suh_u, indices)
+    plan = moe_build_dedup_plan(indices, max_m=rows)
+
+    act_ref = exl3_moe_gate_up_swiglu_prehad(xh_g, xh_u, tg, svh_g, tu, svh_u, suh_d, indices, codebook=cb)
+    act_dd = exl3_moe_gate_up_swiglu_prehad(
+        xh_g, xh_u, tg, svh_g, tu, svh_u, suh_d, indices, codebook=cb, dedup_plan=plan
+    )
+    y_ref = exl3_moe_gemv_post_had(act_ref, td, svh_d, indices, codebook=cb, block_major=True)
+    y_dd = exl3_moe_gemv_post_had(act_dd, td, svh_d, indices, codebook=cb, block_major=True, dedup_plan=plan)
+    mx.eval(act_ref, act_dd, y_ref, y_dd)
+
+    act_err = float(mx.max(mx.abs(act_ref.astype(mx.float32) - act_dd.astype(mx.float32))).item())
+    y_err = float(mx.max(mx.abs(y_ref.astype(mx.float32) - y_dd.astype(mx.float32))).item())
+    assert act_err <= 1e-3, f"MoE dedup act M={rows} {bpw}bpw err={act_err}"
+    assert y_err <= 2e-3, f"MoE dedup down M={rows} {bpw}bpw err={y_err}"
+
+
 def test_sidecar_mtp_path_loading(tmp_path: Path):
     """Sidecar `--mtp-path` loads layers.<N> MTP weights onto a base checkpoint that stripped them."""
     base_dir = tmp_path / "base"

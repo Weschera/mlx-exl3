@@ -1580,6 +1580,298 @@ def _get_moe_gemv_post_had_kernel(
     )
 
 
+@lru_cache(maxsize=8)
+def _get_moe_dedup_plan_kernel(max_m: int):
+    source = f"""
+        constexpr uint MAX_M = {max_m}u;
+        uint tid = thread_position_in_threadgroup.x;
+        uint S = uint(indices_shape[0]);
+
+        threadgroup uint s_exp[32];
+        if (tid < S) {{
+            s_exp[tid] = uint(indices[tid]);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {{
+            uint n_uniq = 0u;
+            uint u_exp[32];
+            uint u_cnt[32];
+            uint u_map[32 * MAX_M];
+            for (uint i = 0u; i < S; ++i) {{
+                uint e = s_exp[i];
+                int found = -1;
+                for (uint u = 0u; u < n_uniq; ++u) {{
+                    if (u_exp[u] == e) {{
+                        found = int(u);
+                        break;
+                    }}
+                }}
+                if (found >= 0) {{
+                    uint u = uint(found);
+                    uint c = u_cnt[u];
+                    if (c < MAX_M) {{
+                        u_map[u * MAX_M + c] = i;
+                        u_cnt[u] = c + 1u;
+                    }}
+                }} else {{
+                    u_exp[n_uniq] = e;
+                    u_cnt[n_uniq] = 1u;
+                    u_map[n_uniq * MAX_M + 0u] = i;
+                    n_uniq++;
+                }}
+            }}
+            for (uint u = 0u; u < S; ++u) {{
+                if (u < n_uniq) {{
+                    uniq_expert[u] = u_exp[u];
+                    slot_counts[u] = u_cnt[u];
+                    for (uint r = 0u; r < MAX_M; ++r) {{
+                        slot_map[u * MAX_M + r] = (r < u_cnt[u]) ? u_map[u * MAX_M + r] : 0u;
+                    }}
+                }} else {{
+                    uniq_expert[u] = 0u;
+                    slot_counts[u] = 0u;
+                    for (uint r = 0u; r < MAX_M; ++r) {{
+                        slot_map[u * MAX_M + r] = 0u;
+                    }}
+                }}
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"exl3_moe_dedup_plan_m{max_m}",
+        input_names=["indices"],
+        output_names=["uniq_expert", "slot_counts", "slot_map"],
+        source=source,
+    )
+
+
+def moe_build_dedup_plan(
+    indices: mx.array,
+    max_m: int,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Build GPU-side expert deduplication plan for M=2..4 MoE routing (zero CPU-GPU sync)."""
+    idx1d = mx.contiguous(indices.reshape(-1).astype(mx.uint32))
+    slots = idx1d.shape[0]
+    if slots > 32 or not (2 <= max_m <= 4):
+        raise ValueError(f"moe_build_dedup_plan requires 2<=max_m<=4 and slots<=32, got max_m={max_m}, slots={slots}")
+    kernel = _get_moe_dedup_plan_kernel(max_m)
+    uniq_expert, slot_counts, slot_map = kernel(
+        inputs=[idx1d],
+        grid=(32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(slots,), (slots,), (slots, max_m)],
+        output_dtypes=[mx.uint32, mx.uint32, mx.uint32],
+    )
+    return uniq_expert, slot_counts, slot_map
+
+
+@lru_cache(maxsize=128)
+def _get_moe_gemv_post_had_dedup_kernel(
+    bits: int,
+    is_half: bool,
+    cb: int,
+    has_bias: bool,
+    max_m: int,
+    u_step: int,
+):
+    nw = 4 * (2 * bits + 1) if is_half else 8 * bits
+    is_half_str = "true" if is_half else "false"
+
+    def _make_row_loop(n_rows: int) -> str:
+        if cb == 2:
+            init = "\n".join(
+                f"            float2 a0_{r} = float2(0.0f), a1_{r} = float2(0.0f), xs_{r} = float2(0.0f);"
+                for r in range(n_rows)
+            )
+            load_x = "\n".join(
+                f"""                    uint kb_{r} = s_slot[{r}] * in_dim + (k_tile + u) * 16u + r0;
+                    float2 x01_{r} = float2(load_half2(x_h + kb_{r}));
+                    float2 x23_{r} = float2(load_half2(x_h + kb_{r} + 8u));
+                    xs_{r} += x01_{r} + x23_{r};"""
+                for r in range(n_rows)
+            )
+            fma_01 = "\n".join(f"                    a0_{r} = fma(wv, x01_{r}, a0_{r});" for r in range(n_rows))
+            fma_23 = "\n".join(f"                    a0_{r} = fma(wv, x23_{r}, a0_{r});" for r in range(n_rows))
+            fma_45 = "\n".join(f"                    a1_{r} = fma(wv, x01_{r}, a1_{r});" for r in range(n_rows))
+            fma_67 = "\n".join(f"                    a1_{r} = fma(wv, x23_{r}, a1_{r});" for r in range(n_rows))
+            store = "\n".join(
+                f"""            {{
+                float xs = xs_{r}.x + xs_{r}.y;
+                float v0 = (a0_{r}.x + a0_{r}.y) * 6.9296875f + xs * (-10.3828125f);
+                float v1 = (a1_{r}.x + a1_{r}.y) * 6.9296875f + xs * (-10.3828125f);
+                v0 += simd_shuffle_xor(v0, 1); v0 += simd_shuffle_xor(v0, 2);
+                v1 += simd_shuffle_xor(v1, 1); v1 += simd_shuffle_xor(v1, 2);
+                if ((lane & 3u) == 0u) {{
+                    s_out[{r}][sub_n * 16u + c0] = v0;
+                    s_out[{r}][sub_n * 16u + c1] = v1;
+                }}
+            }}"""
+                for r in range(n_rows)
+            )
+            return f"""
+{init}
+            for (uint k_tile = 0u; k_tile < k_tiles; k_tile += {u_step}u) {{
+                #pragma unroll
+                for (uint u = 0u; u < {u_step}u; ++u, ptr += 8u * NW) {{
+                    uint32_t w[8];
+                    exl3_extract_w8_dev<BITS, IS_HALF>(ptr, plan, w);
+{load_x}
+                    float2 wv = float2(exl3_mul1_raw_2(w[0], w[1]));
+{fma_01}
+                    wv = float2(exl3_mul1_raw_2(w[2], w[3]));
+{fma_23}
+                    wv = float2(exl3_mul1_raw_2(w[4], w[5]));
+{fma_45}
+                    wv = float2(exl3_mul1_raw_2(w[6], w[7]));
+{fma_67}
+                }}
+            }}
+{store}
+            """
+        init = "\n".join(
+            f"            float2 a0_{r} = float2(0.0f), a1_{r} = float2(0.0f);"
+            for r in range(n_rows)
+        )
+        init_h = "\n".join(
+            f"                half2 h0_{r} = half2(0.0h), h1_{r} = half2(0.0h);"
+            for r in range(n_rows)
+        )
+        inner = "\n".join(
+            f"""                    {{
+                        uint kb = s_slot[{r}] * in_dim + (k_tile + u) * 16u + r0;
+                        half2 x01 = load_half2(x_h + kb);
+                        half2 x23 = load_half2(x_h + kb + 8u);
+                        h0_{r} = fma(w01, x01, h0_{r});
+                        h0_{r} = fma(w23, x23, h0_{r});
+                        h1_{r} = fma(w45, x01, h1_{r});
+                        h1_{r} = fma(w67, x23, h1_{r});
+                    }}"""
+            for r in range(n_rows)
+        )
+        flush_h = "\n".join(
+            f"                a0_{r} += float2(h0_{r}); a1_{r} += float2(h1_{r});"
+            for r in range(n_rows)
+        )
+        store = "\n".join(
+            f"""            {{
+                float v0 = a0_{r}.x + a0_{r}.y;
+                float v1 = a1_{r}.x + a1_{r}.y;
+                v0 += simd_shuffle_xor(v0, 1); v0 += simd_shuffle_xor(v0, 2);
+                v1 += simd_shuffle_xor(v1, 1); v1 += simd_shuffle_xor(v1, 2);
+                if ((lane & 3u) == 0u) {{
+                    s_out[{r}][sub_n * 16u + c0] = v0;
+                    s_out[{r}][sub_n * 16u + c1] = v1;
+                }}
+            }}"""
+            for r in range(n_rows)
+        )
+        return f"""
+{init}
+            for (uint k_tile = 0u; k_tile < k_tiles; k_tile += {u_step}u) {{
+{init_h}
+                #pragma unroll
+                for (uint u = 0u; u < {u_step}u; ++u, ptr += 8u * NW) {{
+                    uint32_t w[8];
+                    exl3_extract_w8_dev<BITS, IS_HALF>(ptr, plan, w);
+                    half2 w01 = exl3_decode_2<CB>(w[0], w[1]);
+                    half2 w23 = exl3_decode_2<CB>(w[2], w[3]);
+                    half2 w45 = exl3_decode_2<CB>(w[4], w[5]);
+                    half2 w67 = exl3_decode_2<CB>(w[6], w[7]);
+{inner}
+                }}
+{flush_h}
+            }}
+{store}
+        """
+
+    branches = [f"        if (cnt == 1u) {{{_make_row_loop(1)}}}"]
+    for m_i in range(2, max_m + 1):
+        branches.append(f"        else if (cnt == {m_i}u) {{{_make_row_loop(m_i)}}}")
+    dispatch_code = "\n".join(branches)
+
+    bias_code = """
+            v0 += float(bias[sbase + 0u]);
+            v1 += float(bias[sbase + 1u]);
+            v2 += float(bias[sbase + 2u]);
+            v3 += float(bias[sbase + 3u]);
+    """ if has_bias else ""
+
+    inputs = ["x_h", "trellis", "svh", "uniq_expert", "slot_counts", "slot_map"]
+    if has_bias:
+        inputs.append("bias")
+
+    source = f"""
+        constexpr int BITS = {bits};
+        constexpr bool IS_HALF = {is_half_str};
+        constexpr int CB = {cb};
+        constexpr uint NW = {nw}u;
+        constexpr uint MAX_M = {max_m}u;
+
+        uint u_idx = threadgroup_position_in_grid.y;
+        uint cnt = slot_counts[u_idx];
+        if (cnt == 0u) return;
+
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u;
+        uint sub_n = tid >> 5;
+        uint n_block = threadgroup_position_in_grid.x;
+
+        uint expert = uniq_expert[u_idx];
+        uint n_blocks = uint(trellis_shape[1]);
+        uint k_tiles = uint(trellis_shape[2]);
+        uint in_dim = k_tiles * 16u;
+        uint out_dim = n_blocks * 128u;
+
+        uint s_slot[MAX_M];
+        #pragma unroll
+        for (uint r = 0u; r < MAX_M; ++r) {{
+            s_slot[r] = slot_map[u_idx * MAX_M + r];
+        }}
+
+        Exl3LanePlan plan = make_lane_plan<BITS, IS_HALF>(lane);
+        uint r0 = (lane & 3u) * 2u;
+        uint c0 = lane >> 2;
+        uint c1 = c0 + 8u;
+
+        threadgroup float s_out[MAX_M][128];
+        const device uint32_t* ptr = trellis + ((expert * n_blocks + n_block) * k_tiles * 8u + sub_n) * NW;
+
+{dispatch_code}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Parallel warps 0..cnt-1 run post-Hadamard + svh + bias epilogue for each shared slot!
+        if (sub_n < cnt) {{
+            float v0 = s_out[sub_n][lane * 4u + 0u];
+            float v1 = s_out[sub_n][lane * 4u + 1u];
+            float v2 = s_out[sub_n][lane * 4u + 2u];
+            float v3 = s_out[sub_n][lane * 4u + 3u];
+            fwht_128_simd(v0, v1, v2, v3, lane);
+
+            uint col = n_block * 128u + lane * 4u;
+            uint sbase = expert * out_dim + col;
+            v0 *= float(svh[sbase + 0u]);
+            v1 *= float(svh[sbase + 1u]);
+            v2 *= float(svh[sbase + 2u]);
+            v3 *= float(svh[sbase + 3u]);
+            {bias_code}
+
+            uint out_base = s_slot[sub_n] * out_dim + col;
+            out[out_base + 0u] = T(v0);
+            out[out_base + 1u] = T(v1);
+            out[out_base + 2u] = T(v2);
+            out[out_base + 3u] = T(v3);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"exl3_moe_gemv_dd_b{bits}_h{int(is_half)}_cb{cb}_bi{int(has_bias)}_m{max_m}_u{u_step}",
+        input_names=inputs,
+        output_names=["out"],
+        header=_EXL3_METAL_HEADER,
+        source=source,
+    )
+
+
 def exl3_moe_gemv_post_had(
     x_h: mx.array,
     trellis: mx.array,
@@ -1590,6 +1882,7 @@ def exl3_moe_gemv_post_had(
     out_dtype: mx.Dtype | None = None,
     *,
     block_major: bool = False,
+    dedup_plan: tuple[mx.array, mx.array, mx.array] | None = None,
 ) -> mx.array:
     """Fused MoE (x_h @ W_hat[e]) @ H128 * svh[e] + bias[e] in a single Metal dispatch."""
     if block_major:
@@ -1610,11 +1903,33 @@ def exl3_moe_gemv_post_had(
         raise ValueError("Half-integer EXL3 bitrates require the mul1 codebook")
 
     x2d = mx.contiguous(x_h.reshape(-1, in_features))
-    idx1d = mx.contiguous(indices.reshape(-1).astype(mx.uint32))
     slots = x2d.shape[0]
     dtype = out_dtype or x_h.dtype
     if slots == 0:
         return mx.zeros((0, out_features), dtype=dtype)
+
+    if block_major and dedup_plan is not None:
+        uniq_expert, slot_counts, slot_map = dedup_plan
+        max_m = slot_map.shape[1]
+        u_step = 4 if k_tiles % 4 == 0 else (2 if k_tiles % 2 == 0 else 1)
+        trellis_u32 = mx.contiguous(trellis).view(mx.uint32)
+        inputs = [x2d, trellis_u32, mx.contiguous(svh), uniq_expert, slot_counts, slot_map]
+        if bias is not None:
+            inputs.append(mx.contiguous(bias))
+        kernel = _get_moe_gemv_post_had_dedup_kernel(
+            spec.bits, spec.is_half, int(codebook), bias is not None, max_m, u_step
+        )
+        (out,) = kernel(
+            inputs=inputs,
+            template=[("T", dtype)],
+            grid=(n_blocks * 256, slots, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(slots, out_features)],
+            output_dtypes=[dtype],
+        )
+        return out
+
+    idx1d = mx.contiguous(indices.reshape(-1).astype(mx.uint32))
 
     total_blocks = n_blocks * slots
     if total_blocks <= 32 and k_tiles >= 16:
@@ -1959,6 +2274,233 @@ def _get_moe_gate_up_swiglu_prehad_kernel(
     )
 
 
+@lru_cache(maxsize=128)
+def _get_moe_gate_up_swiglu_prehad_dedup_kernel(
+    bits: int,
+    is_half: bool,
+    cb: int,
+    swiglu_limit: float,
+    max_m: int,
+    u_step: int,
+):
+    nw = 4 * (2 * bits + 1) if is_half else 8 * bits
+    is_half_str = "true" if is_half else "false"
+    clamp_code = f"""
+            g0 = min(g0, {swiglu_limit}f); g1 = min(g1, {swiglu_limit}f);
+            g2 = min(g2, {swiglu_limit}f); g3 = min(g3, {swiglu_limit}f);
+            u0 = clamp(u0, -{swiglu_limit}f, {swiglu_limit}f); u1 = clamp(u1, -{swiglu_limit}f, {swiglu_limit}f);
+            u2 = clamp(u2, -{swiglu_limit}f, {swiglu_limit}f); u3 = clamp(u3, -{swiglu_limit}f, {swiglu_limit}f);
+    """ if swiglu_limit > 0.0 else ""
+
+    def _make_pass(trellis_var: str, x_var: str, s_arr: str, n_rows: int) -> str:
+        if cb == 2:
+            init = "\n".join(
+                f"            float2 a0_{r} = float2(0.0f), a1_{r} = float2(0.0f), xs_{r} = float2(0.0f);"
+                for r in range(n_rows)
+            )
+            load_x = "\n".join(
+                f"""                    uint kb_{r} = s_slot[{r}] * in_dim + (k_tile + u) * 16u + r0;
+                    float2 x01_{r} = float2(load_half2({x_var} + kb_{r}));
+                    float2 x23_{r} = float2(load_half2({x_var} + kb_{r} + 8u));
+                    xs_{r} += x01_{r} + x23_{r};"""
+                for r in range(n_rows)
+            )
+            fma_01 = "\n".join(f"                    a0_{r} = fma(wv, x01_{r}, a0_{r});" for r in range(n_rows))
+            fma_23 = "\n".join(f"                    a0_{r} = fma(wv, x23_{r}, a0_{r});" for r in range(n_rows))
+            fma_45 = "\n".join(f"                    a1_{r} = fma(wv, x01_{r}, a1_{r});" for r in range(n_rows))
+            fma_67 = "\n".join(f"                    a1_{r} = fma(wv, x23_{r}, a1_{r});" for r in range(n_rows))
+            store = "\n".join(
+                f"""            {{
+                float xs = xs_{r}.x + xs_{r}.y;
+                float v0 = (a0_{r}.x + a0_{r}.y) * 6.9296875f + xs * (-10.3828125f);
+                float v1 = (a1_{r}.x + a1_{r}.y) * 6.9296875f + xs * (-10.3828125f);
+                v0 += simd_shuffle_xor(v0, 1); v0 += simd_shuffle_xor(v0, 2);
+                v1 += simd_shuffle_xor(v1, 1); v1 += simd_shuffle_xor(v1, 2);
+                if ((lane & 3u) == 0u) {{
+                    {s_arr}[{r}][sub_n * 16u + c0] = v0;
+                    {s_arr}[{r}][sub_n * 16u + c1] = v1;
+                }}
+            }}"""
+                for r in range(n_rows)
+            )
+            return f"""
+        {{
+            const device uint32_t* ptr = {trellis_var} + tile_offset;
+{init}
+            for (uint k_tile = 0u; k_tile < k_tiles; k_tile += {u_step}u) {{
+                #pragma unroll
+                for (uint u = 0u; u < {u_step}u; ++u, ptr += 8u * NW) {{
+                    uint32_t w[8];
+                    exl3_extract_w8_dev<BITS, IS_HALF>(ptr, plan, w);
+{load_x}
+                    float2 wv = float2(exl3_mul1_raw_2(w[0], w[1]));
+{fma_01}
+                    wv = float2(exl3_mul1_raw_2(w[2], w[3]));
+{fma_23}
+                    wv = float2(exl3_mul1_raw_2(w[4], w[5]));
+{fma_45}
+                    wv = float2(exl3_mul1_raw_2(w[6], w[7]));
+{fma_67}
+                }}
+            }}
+{store}
+        }}
+            """
+        init = "\n".join(
+            f"            float2 a0_{r} = float2(0.0f), a1_{r} = float2(0.0f);"
+            for r in range(n_rows)
+        )
+        init_h = "\n".join(
+            f"                half2 h0_{r} = half2(0.0h), h1_{r} = half2(0.0h);"
+            for r in range(n_rows)
+        )
+        inner = "\n".join(
+            f"""                    {{
+                        uint kb = s_slot[{r}] * in_dim + (k_tile + u) * 16u + r0;
+                        half2 x01 = load_half2({x_var} + kb);
+                        half2 x23 = load_half2({x_var} + kb + 8u);
+                        h0_{r} = fma(w01, x01, h0_{r});
+                        h0_{r} = fma(w23, x23, h0_{r});
+                        h1_{r} = fma(w45, x01, h1_{r});
+                        h1_{r} = fma(w67, x23, h1_{r});
+                    }}"""
+            for r in range(n_rows)
+        )
+        flush_h = "\n".join(
+            f"                a0_{r} += float2(h0_{r}); a1_{r} += float2(h1_{r});"
+            for r in range(n_rows)
+        )
+        store = "\n".join(
+            f"""            {{
+                float v0 = a0_{r}.x + a0_{r}.y;
+                float v1 = a1_{r}.x + a1_{r}.y;
+                v0 += simd_shuffle_xor(v0, 1); v0 += simd_shuffle_xor(v0, 2);
+                v1 += simd_shuffle_xor(v1, 1); v1 += simd_shuffle_xor(v1, 2);
+                if ((lane & 3u) == 0u) {{
+                    {s_arr}[{r}][sub_n * 16u + c0] = v0;
+                    {s_arr}[{r}][sub_n * 16u + c1] = v1;
+                }}
+            }}"""
+            for r in range(n_rows)
+        )
+        return f"""
+        {{
+            const device uint32_t* ptr = {trellis_var} + tile_offset;
+{init}
+            for (uint k_tile = 0u; k_tile < k_tiles; k_tile += {u_step}u) {{
+{init_h}
+                #pragma unroll
+                for (uint u = 0u; u < {u_step}u; ++u, ptr += 8u * NW) {{
+                    uint32_t w[8];
+                    exl3_extract_w8_dev<BITS, IS_HALF>(ptr, plan, w);
+                    half2 w01 = exl3_decode_2<CB>(w[0], w[1]);
+                    half2 w23 = exl3_decode_2<CB>(w[2], w[3]);
+                    half2 w45 = exl3_decode_2<CB>(w[4], w[5]);
+                    half2 w67 = exl3_decode_2<CB>(w[6], w[7]);
+{inner}
+                }}
+{flush_h}
+            }}
+{store}
+        }}
+        """
+
+    branches = []
+    for m_i in range(1, max_m + 1):
+        prefix = "        if" if m_i == 1 else "        else if"
+        pg = _make_pass("trellis_g", "xh_g", "s_gate", m_i)
+        pu = _make_pass("trellis_u", "xh_u", "s_up", m_i)
+        branches.append(f"{prefix} (cnt == {m_i}u) {{\n{pg}\n{pu}\n        }}")
+    dispatch_code = "\n".join(branches)
+
+    source = f"""
+        constexpr int BITS = {bits};
+        constexpr bool IS_HALF = {is_half_str};
+        constexpr int CB = {cb};
+        constexpr uint NW = {nw}u;
+        constexpr uint MAX_M = {max_m}u;
+
+        uint u_idx = threadgroup_position_in_grid.y;
+        uint cnt = slot_counts[u_idx];
+        if (cnt == 0u) return;
+
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u;
+        uint sub_n = tid >> 5;
+        uint n_block = threadgroup_position_in_grid.x;
+
+        uint expert = uniq_expert[u_idx];
+        uint n_blocks = uint(trellis_g_shape[1]);
+        uint k_tiles = uint(trellis_g_shape[2]);
+        uint in_dim = k_tiles * 16u;
+        uint out_dim = n_blocks * 128u;
+
+        uint s_slot[MAX_M];
+        #pragma unroll
+        for (uint r = 0u; r < MAX_M; ++r) {{
+            s_slot[r] = slot_map[u_idx * MAX_M + r];
+        }}
+
+        Exl3LanePlan plan = make_lane_plan<BITS, IS_HALF>(lane);
+        uint r0 = (lane & 3u) * 2u;
+        uint c0 = lane >> 2;
+        uint c1 = c0 + 8u;
+
+        threadgroup float s_gate[MAX_M][128];
+        threadgroup float s_up[MAX_M][128];
+
+        uint tile_offset = ((expert * n_blocks + n_block) * k_tiles * 8u + sub_n) * NW;
+
+{dispatch_code}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Parallel warps 0..cnt-1 run post-Hadamard + Clamped SwiGLU + down_proj pre-Hadamard!
+        if (sub_n < cnt) {{
+            float g0 = s_gate[sub_n][lane * 4u + 0u], g1 = s_gate[sub_n][lane * 4u + 1u];
+            float g2 = s_gate[sub_n][lane * 4u + 2u], g3 = s_gate[sub_n][lane * 4u + 3u];
+            fwht_128_simd(g0, g1, g2, g3, lane);
+
+            float u0 = s_up[sub_n][lane * 4u + 0u], u1 = s_up[sub_n][lane * 4u + 1u];
+            float u2 = s_up[sub_n][lane * 4u + 2u], u3 = s_up[sub_n][lane * 4u + 3u];
+            fwht_128_simd(u0, u1, u2, u3, lane);
+
+            uint col = n_block * 128u + lane * 4u;
+            uint sbase = expert * out_dim + col;
+            g0 *= float(svh_g[sbase + 0u]); g1 *= float(svh_g[sbase + 1u]);
+            g2 *= float(svh_g[sbase + 2u]); g3 *= float(svh_g[sbase + 3u]);
+            u0 *= float(svh_u[sbase + 0u]); u1 *= float(svh_u[sbase + 1u]);
+            u2 *= float(svh_u[sbase + 2u]); u3 *= float(svh_u[sbase + 3u]);
+
+            {clamp_code}
+            float a0 = (g0 / (1.0f + exp(-g0))) * u0;
+            float a1 = (g1 / (1.0f + exp(-g1))) * u1;
+            float a2 = (g2 / (1.0f + exp(-g2))) * u2;
+            float a3 = (g3 / (1.0f + exp(-g3))) * u3;
+
+            a0 *= float(suh_d[sbase + 0u]); a1 *= float(suh_d[sbase + 1u]);
+            a2 *= float(suh_d[sbase + 2u]); a3 *= float(suh_d[sbase + 3u]);
+            fwht_128_simd(a0, a1, a2, a3, lane);
+
+            uint ob = s_slot[sub_n] * out_dim + col;
+            act_h[ob + 0u] = T(a0);
+            act_h[ob + 1u] = T(a1);
+            act_h[ob + 2u] = T(a2);
+            act_h[ob + 3u] = T(a3);
+        }}
+    """
+    lim_tag = str(swiglu_limit).replace(".", "p")
+    return mx.fast.metal_kernel(
+        name=f"exl3_moe_gu_swiglu_dd_b{bits}_h{int(is_half)}_cb{cb}_l{lim_tag}_m{max_m}_u{u_step}",
+        input_names=[
+            "xh_g", "xh_u", "trellis_g", "svh_g", "trellis_u", "svh_u", "suh_d",
+            "uniq_expert", "slot_counts", "slot_map",
+        ],
+        output_names=["act_h"],
+        header=_EXL3_METAL_HEADER,
+        source=source,
+    )
+
+
 def exl3_moe_gate_up_swiglu_prehad(
     xh_gate: mx.array,
     xh_up: mx.array,
@@ -1970,14 +2512,44 @@ def exl3_moe_gate_up_swiglu_prehad(
     indices: mx.array,
     codebook: Codebook = Codebook.MUL1,
     swiglu_limit: float = 10.0,
+    *,
+    dedup_plan: tuple[mx.array, mx.array, mx.array] | None = None,
 ) -> mx.array:
     """Fused MoE gate + up EXL3 GEMV + Clamped SwiGLU + down_proj pre-Hadamard (block-major only)."""
     _, n_blocks, k_tiles, _, packed_u16 = trellis_gate.shape
     out_features = n_blocks * 128
     spec = bitrate_from_trellis_width(packed_u16)
     slots = xh_gate.shape[0]
-    idx1d = mx.contiguous(indices.reshape(-1).astype(mx.uint32))
     u_step = 4 if k_tiles % 4 == 0 else (2 if k_tiles % 2 == 0 else 1)
+
+    if dedup_plan is not None:
+        uniq_expert, slot_counts, slot_map = dedup_plan
+        max_m = slot_map.shape[1]
+        kernel = _get_moe_gate_up_swiglu_prehad_dedup_kernel(
+            spec.bits, spec.is_half, int(codebook), float(swiglu_limit), max_m, u_step
+        )
+        (act_h,) = kernel(
+            inputs=[
+                mx.contiguous(xh_gate),
+                mx.contiguous(xh_up),
+                mx.contiguous(trellis_gate).view(mx.uint32),
+                mx.contiguous(svh_gate),
+                mx.contiguous(trellis_up).view(mx.uint32),
+                mx.contiguous(svh_up),
+                mx.contiguous(suh_down),
+                uniq_expert,
+                slot_counts,
+                slot_map,
+            ],
+            template=[("T", xh_gate.dtype)],
+            grid=(n_blocks * 256, slots, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(slots, out_features)],
+            output_dtypes=[xh_gate.dtype],
+        )
+        return act_h
+
+    idx1d = mx.contiguous(indices.reshape(-1).astype(mx.uint32))
 
     kernel = _get_moe_gate_up_swiglu_prehad_kernel(
         spec.bits, spec.is_half, int(codebook), float(swiglu_limit), u_step

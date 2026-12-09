@@ -37,6 +37,7 @@ from ..kernels import (
     exl3_moe_gemv_post_had,
     hadamard_128_dual,
     hadamard_128_dual_broadcast_indexed,
+    moe_build_dedup_plan,
 )
 from ..nn import EXL3Linear, EXL3SwitchLinear
 
@@ -442,6 +443,17 @@ class Glm5NextSwitchMLP(nn.Module):
         ):
             orig_batch = x.shape[:-1]
             top_k = indices.shape[-1]
+            n_tok = 1
+            for d_b in orig_batch:
+                n_tok *= d_b
+            use_dedup = (
+                n_tok * top_k <= 32
+                and (
+                    (3 <= n_tok <= 4)
+                    or (n_tok == 2 and self.gate_proj.num_experts <= 128)
+                )
+            )
+            dedup_plan = moe_build_dedup_plan(indices, max_m=n_tok) if use_dedup else None
             xh_g, xh_u = hadamard_128_dual_broadcast_indexed(
                 x, self.gate_proj["suh"], self.up_proj["suh"], indices
             )
@@ -456,6 +468,7 @@ class Glm5NextSwitchMLP(nn.Module):
                 indices,
                 codebook=self.gate_proj.codebook,
                 swiglu_limit=self.swiglu_limit,
+                dedup_plan=dedup_plan,
             )
             down_bias = self.down_proj["bias"] if "bias" in self.down_proj else None
             y = exl3_moe_gemv_post_had(
@@ -467,6 +480,7 @@ class Glm5NextSwitchMLP(nn.Module):
                 bias=down_bias,
                 out_dtype=x.dtype,
                 block_major=True,
+                dedup_plan=dedup_plan,
             )
             return y.reshape(*orig_batch, top_k, self.down_proj.output_dims)
 
