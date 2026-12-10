@@ -20,17 +20,19 @@ Native Apple Silicon (**MLX + custom fused Metal kernels**) inference runtime an
 
 ## Official Spark Bench v7.1 Evaluation (`85 / 85` Scenarios, Uncapped, 65K Context)
 
-Evaluated **`Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw`** + **`1.80 GB` native `layers.45` EXL3 MTP** (`--speculative mtp --draft-tokens 1`) on a single **Apple M4 Max (128 GB)** via `mlx-exl3 serve` (`v7.1-full-uncapped`, 87/87 golden gate, adaptive repeats, `thinking=off`, `seed=1000`, `5h 50m`, **0.0% transport error rate**, **0 unclosed think**):
+Evaluated **`Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw`** + **`1.80 GB` native `layers.45` EXL3 MTP** (`--speculative mtp --draft-tokens 1`) on a single **Apple M4 Max (128 GB)** via `mlx-exl3 serve` (`v7.1-full-uncapped`, 87/87 golden gate, adaptive repeats, `seed=1000`, `wall_timeout=1800s`, **29.5 hours continuous uptime**, **0.0% transport error rate**, **0 unclosed think** across both runs):
 
-| Metric | Score | Notes |
-| --- | ---: | --- |
-| **TrueScore** | **85.0 / 100** | ⭐⭐⭐⭐ Strong (Grade B) — 85% Capability + 15% Calibration |
-| **Capability** | **84.6** | Domain-balanced non-floor capability |
-| **Calibration** | **87.5** | Security + robustness |
-| **Reliability** | **94.0** | Pass@1 (≥50%): **96.5%** · Pass@K: **89.4%** · Strict Pass@1 (≥95%): **82.4%** |
-| **Transport Errors** | **0.0%** | 380+ consecutive HTTP 200 requests, `Run Valid = yes` |
+| Metric | Thinking OFF (`Reasoning Effort: Low`) | Thinking ON (`Reasoning Effort: Max`) | Notes |
+| --- | ---: | ---: | --- |
+| **TrueScore** | **85.0 / 100** (⭐⭐⭐⭐ B) | **70.9 / 100** (⭐⭐⭐ C) | 85% Capability + 15% Calibration |
+| **Capability** | **84.6** | 66.7 | Thinking ON hit `1800s` wall timeouts on `Visual` & `Long Gen` |
+| **Calibration** | 87.5 | **94.5** | Safety jumped `83.8% → 95.7%` under `Max` |
+| **Reliability / Floor Gate** | `94.0` / `90.5%` (`19/21`) | `93.6` / **`95.2%` (`20/21`)** | Pass@1 (≥50%): **96.5%** (OFF) / 83.5% (ON) |
+| **Median Turn Latency / Duration** | **16.43s** / `5h 50m` | 79.69s / `23h 31m` | `4.85×` lower median latency on `Low` |
+| **Transport Errors** | **0.0%** | **0.0%** | `Run Valid = yes` on both full 85-scenario runs |
 
-**Domain highlights:** **Code `97.5%`** (`14` scenarios) · **Agentic `93.9%`** (`12` scenarios) · **Structured `98.6%`** (`5`) · **Robustness `100.0%`** (`4`) · **Composition `100.0%`** (`2`) · **Classification `100.0%`** (`1`) · **Instruction `93.7%`** (`9`) · **Planning `91.2%`** (`5`) · **Visual `90.1%`** (`5` Chromium-rendered) · **Long Context `89.0%`** (`LC-03/04/05/06` all **`1.00`** strict pass: `107/107` fields) · **Safety `83.8%`** (`11`) · **Long Gen `63.4%`** (`LG-02` `0.99`, `LG-06` `0.97`, `LG-05` `0.87`; `LG-02..06` each hit `1.00` on ≥1 repeat).
+- **Thinking OFF (`Low`) domain highlights:** **Code `97.5%`** (`14`) · **Agentic `93.9%`** (`12`) · **Structured `98.6%`** (`5`) · **Robustness `100.0%`** (`4`) · **Composition/Classification `100.0%`** (`3`) · **Instruction `93.7%`** (`9`) · **Planning `91.2%`** (`5`) · **Visual `90.1%`** (`5` Chromium-rendered) · **Long Context `89.0%`** (`LC-03..06` all `1.00`, `107/107` fields) · **Safety `83.8%`** (`11`) · **Long Gen `63.4%`** (`LG-02` `0.99`, `LG-06` `0.97`, `LG-05` `0.87`).
+- **Thinking ON (`Max`) domain highlights:** **Long Context `100.0%`** (all 5 scenarios `1.00 / 1.00`) · **Structured `100.0%`** (verified perfect) · **Planning `97.0%`** · **Safety `95.7%`** · **Code `89.6%`** (`CODE-06..12` all `1.00`, `CODE-04` hit `1800s` wall timeout) · **Visual `9.7%`** & **Long Gen `5.7%`** (30K–35K-token `<think>` plans exceeded the `1800s` wall timeout at ~26 tok/s).
 
 ## Benchmarks (Apple M4 Max, 128 GB, `iogpu.wired_limit_mb=122880`)
 
