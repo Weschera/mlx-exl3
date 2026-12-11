@@ -14,6 +14,7 @@ Native Apple Silicon (**MLX + custom fused Metal kernels**) inference runtime an
 - **Fused MoE & Dense SwiGLU pipelines:**
   - 3-kernel fused MoE (`hadamard_128_dual_broadcast_indexed` + register-halved `exl3_moe_gate_up_swiglu_prehad` + `exl3_moe_gemv_post_had`).
   - Split-K parallel dense MLP (`hadamard_128_dual` + `exl3_dense_gate_up_swiglu_prehad` running `gate` and `up` concurrently across all GPU cores).
+- **Built-in `qwen4_moe` (`Qwen4-35B-A3B`) architecture:** Supports `Mia-AiLab/Qwen4-35B-A3B-EXL3-2.5bpw` (`13.7–14.5 GB` active GPU RAM) with 4-stream GatedResidual hyper-connections, mega-fused 30-layer Gated DeltaNet (GDN) linear attention, 10-layer QSA sparse attention + fused partial RoPE, zero-copy `np.memmap` Per-Layer Embeddings (**both** 41 GB BF16 safetensors shards **and** compact 11 GB `engram-IQ4_NL.gguf_file` via auto-discovery or `MLX_EXL3_PLE_GGUF`), 256-expert EXL3 MoE + fused Q6 shared expert/router, native hyper-connection MTP (`K=2`), greedy coarse-to-fine exact-6bit `lm_head`, and strict fast-path `ContextCopy`.
 - **Built-in `glm5_next` (`GLM-5.3-Flash`) architecture:** Supports `Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw` with cross-layer fused `mhc_apply + next mhc_proj` + 16-lane SIMD Sinkhorn-Knopp + RMSNorm + fused KDA `qkv_proj` pre-Hadamard, **mega-fused Metal KDA** (`conv1d+silu + forget_gate + sigmoid(beta) + L2-norm + KDA state recurrence + o_norm + o_proj pre-Hadamard` in a single Metal dispatch per layer with optional per-step rollback states), absorbed KPool-DSA NoPE MLA (`s <= 8`), and 288-expert MoE + shared expert alongside all `mlx-lm` architectures.
 - **OpenAI-compatible server (Spark Bench v7.1 verified):** Ready for **Hermes Agent**, OpenAI SDKs, and agentic harnesses (`/v1/models`, `/v1/chat/completions`, `/v1/completions` with `<think>` → `reasoning_content`, GLM-5 XML & JSON `<tool_call>` parsing, exact multi-turn `PrefixCacheState` KV/KDA/MTP reuse, SSE disconnect abort, `max_completion_tokens`, `stream_options.include_usage`, and automatic startup Metal warmup).
 - **macOS memory guardrails:** Automatically caps MLX memory/cache limits relative to your Mac's `max_recommended_working_set_size` (override via `MLX_EXL3_MEM_LIMIT_GB` or `--mem-limit-gb`).
@@ -34,7 +35,17 @@ Evaluated **`Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw`** + **`1.80 GB` native `layers
 - **Thinking OFF (`Low`) domain highlights:** **Code `97.5%`** (`14`) · **Agentic `93.9%`** (`12`) · **Structured `98.6%`** (`5`) · **Robustness `100.0%`** (`4`) · **Composition/Classification `100.0%`** (`3`) · **Instruction `93.7%`** (`9`) · **Planning `91.2%`** (`5`) · **Visual `90.1%`** (`5` Chromium-rendered) · **Long Context `89.0%`** (`LC-03..06` all `1.00`, `107/107` fields) · **Safety `83.8%`** (`11`) · **Long Gen `63.4%`** (`LG-02` `0.99`, `LG-06` `0.97`, `LG-05` `0.87`).
 - **Thinking ON (`Max`) domain highlights:** **Long Context `100.0%`** (all 5 scenarios `1.00 / 1.00`) · **Structured `100.0%`** (verified perfect) · **Planning `97.0%`** · **Safety `95.7%`** · **Code `89.6%`** (`CODE-06..12` all `1.00`, `CODE-04` hit `1800s` wall timeout) · **Visual `9.7%`** & **Long Gen `5.7%`** (30K–35K-token `<think>` plans exceeded the `1800s` wall timeout at ~26 tok/s).
 
-## Benchmarks (Apple M4 Max, 128 GB, `iogpu.wired_limit_mb=122880`)
+## Benchmarks (Apple M4 Max 128 GB & Base M4 Mac mini 24 GB)
+
+- **`Mia-AiLab/Qwen4-35B-A3B-EXL3-2.5bpw` (35B MoE / 3B active, `13.7–14.5 GB` active GPU RAM, native MTP `K=2`, greedy):**
+  - **Mac Studio (M4 Max 128 GB, BF16 mmap PLE):**
+    - Short prompts (200 tok): **`197.36 tok/s`** JSON (Think OFF), **`193.26 tok/s`** Fibonacci (Think OFF, `80.9%` acc), **`191.90 tok/s`** Quicksort (Think ON, `78.8%` acc) — `600/600` bit-exact greedy parity vs full 6-bit `lm_head`
+    - Long outputs (1.3K–1.9K tok): **`165.22 tok/s`** Python (Think OFF), **`174.05 tok/s`** Python (Think ON), **`174.22 tok/s`** 25-record JSON (Think OFF)
+    - Long context (21K / 42K / 65K prompt tokens, 50%-depth needle): **`96.02 / 80.18 / 73.88 tok/s`** decode, **`502–543 tok/s`** prefill (`16.0–17.2 GB` peak GPU RAM)
+  - **Base Mac mini (M4 24 GB, 13.6 GB non-PLE EXL3 shards + 11 GB `engram-IQ4_NL.gguf_file` PLE, ~zero swap):**
+    - Short prompts (200 tok): **`53.1–58.6 tok/s`** cold PLE / **`60.4–69.8 tok/s`** warm PLE (`33.0–34.9 tok/s` with MTP off; `13.67 GB` active / `13.95 GB` peak GPU RAM)
+    - Long outputs (1.3K–1.9K tok): **`61.77 tok/s`** Python (Think OFF, **+29.9%** vs `llama.cpp` `GSQ-RCO-IQ3_XXS` `47.56`), **`56.69 tok/s`** 25-record JSON (**+33.0%** vs `42.61`)
+    - Long context (21K / 42K prompt tokens, 2/2 needle PASS): **`32.69 / 28.57 tok/s`** decode, **`158–162 tok/s`** prefill (`16.0–16.5 GB` peak GPU RAM; note: batched EXL3 prefill and long-context QSA/MTP decode are not yet tuned, so `llama.cpp` currently leads on 21K–42K prefill at `240–245 tok/s`)
 
 - **`Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw` (320B MoE / 18B active, `96.73 GB`, `36,547` EXL3 layers):**
   - **Native `layers.45` EXL3 MTP (`--speculative mtp --mtp-path ...`, `1.80 GB` sidecar):** **`26.24–26.47 tok/s`** decode (**`2.32×`** vs `11.4 tok/s` baseline; **`78.7–80.7%`** draft acceptance, `2.52 ms` MTP step, `105.61 GB` peak RAM)

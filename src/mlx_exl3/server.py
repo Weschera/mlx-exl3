@@ -131,10 +131,16 @@ def _format_chat_prompt(tokenizer: Any, req: ChatCompletionRequest) -> tuple[str
     template_kwargs: dict[str, Any] = dict(req.chat_template_kwargs or {})
     if req.reasoning and isinstance(req.reasoning, dict) and "effort" in req.reasoning:
         template_kwargs.setdefault("reasoning_effort", req.reasoning["effort"])
-    if template_kwargs.get("enable_thinking") is False and "reasoning_effort" not in template_kwargs:
+    tpl_str = str(getattr(tokenizer, "chat_template", "") or "")
+    if (
+        template_kwargs.get("enable_thinking") is False
+        and "reasoning_effort" not in template_kwargs
+        and "enable_thinking" not in tpl_str
+    ):
         # Models like GLM-5.3-Flash ignore `enable_thinking` and control reasoning via
         # `reasoning_effort` (`low`/`high`/`max`); mapping False -> "low" stays in-distribution
         # instead of force-closing `<think></think>` after `Reasoning Effort: Max`.
+        # Templates that natively read `enable_thinking` (e.g. Qwen4) handle False directly.
         template_kwargs["reasoning_effort"] = "low"
     if req.tools:
         template_kwargs["tools"] = req.tools
@@ -196,7 +202,25 @@ def _parse_tool_call_body(body: str) -> dict[str, str] | None:
         except json.JSONDecodeError:
             pass
 
-    # 2. GLM-5 XML format: fn_name<arg_key>k</arg_key><arg_value>v</arg_value>...
+    # 2. Qwen4 XML format: <function=name>\n<parameter=k>\nv\n</parameter>\n</function>
+    if "<function=" in s:
+        fn_m = re.search(r"<function=([^>\n]+)>", s)
+        if fn_m:
+            name = fn_m.group(1).strip()
+            args_dict: dict[str, Any] = {}
+            for raw_k, raw_v in re.findall(
+                r"<parameter=([^>\n]+)>\s*(.*?)\s*</parameter>", s, flags=re.DOTALL
+            ):
+                key = raw_k.strip()
+                val_str = raw_v.strip()
+                try:
+                    val: Any = json.loads(val_str)
+                except json.JSONDecodeError:
+                    val = raw_v.strip("\n")
+                args_dict[key] = val
+            return {"name": name, "arguments": json.dumps(args_dict, ensure_ascii=False)}
+
+    # 3. GLM-5 XML format: fn_name<arg_key>k</arg_key><arg_value>v</arg_value>...
     first_tag = s.find("<arg_key>")
     if first_tag == -1:
         name = s.splitlines()[0].strip()

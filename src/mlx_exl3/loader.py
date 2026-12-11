@@ -168,7 +168,7 @@ def inspect_checkpoint(path_or_repo: str | Path, revision: str | None = None) ->
     for sf_path in _safetensors_files(model_path):
         with safe_open(str(sf_path), framework="numpy") as f:
             for key in f.keys():
-                if mtp_marker and not has_mtp and mtp_marker in key:
+                if not has_mtp and ((mtp_marker and mtp_marker in key) or key.startswith("mtp.")):
                     has_mtp = True
                 sl = f.get_slice(key)
                 shape = tuple(sl.get_shape())
@@ -829,6 +829,8 @@ def load_exl3_model(
         model.load_weights(list(regular_weights.items()), strict=False)
         regular_weights.clear()
     del regular_weights
+    if hasattr(model, "attach_ple_mmap"):
+        model.attach_ple_mmap(model_path)
     gc.collect()
 
     if not lazy:

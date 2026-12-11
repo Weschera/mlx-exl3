@@ -5,10 +5,15 @@ from __future__ import annotations
 from typing import Any
 
 from .glm5_next import Glm5NextModel, Glm5NextModelArgs
+from .qwen4_moe import Qwen4MoeModel, Qwen4MoeModelArgs
 
 CUSTOM_MODELS: dict[str, tuple[type, type]] = {
     "glm5_next": (Glm5NextModel, Glm5NextModelArgs),
     "glm5_next_text": (Glm5NextModel, Glm5NextModelArgs),
+    "qwen4_moe": (Qwen4MoeModel, Qwen4MoeModelArgs),
+    "qwen4_moe_text": (Qwen4MoeModel, Qwen4MoeModelArgs),
+    "qwen4_exp": (Qwen4MoeModel, Qwen4MoeModelArgs),
+    "qwen4_exp_text": (Qwen4MoeModel, Qwen4MoeModelArgs),
 }
 
 
@@ -22,5 +27,7 @@ __all__ = [
     "CUSTOM_MODELS",
     "Glm5NextModel",
     "Glm5NextModelArgs",
+    "Qwen4MoeModel",
+    "Qwen4MoeModelArgs",
     "get_custom_model_classes",
 ]

@@ -199,8 +199,75 @@ class NgramDrafter:
         return []
 
 
+class ContextCopyIndex:
+    """O(1) 3-gram suffix lookup over prompt + generated tokens for zero-cost speculative bursts."""
+
+    def __init__(self, max_positions_per_key: int = 8):
+        self._max_pos = max_positions_per_key
+        self._pos: dict[tuple[int, int, int], list[int]] = {}
+        self._indexed_len = 0
+
+    def update(self, history: list[int]) -> None:
+        n = len(history)
+        start = max(3, self._indexed_len)
+        for i in range(start, n):
+            key = (history[i - 3], history[i - 2], history[i - 1])
+            lst = self._pos.get(key)
+            if lst is None:
+                self._pos[key] = [i]
+            else:
+                lst.append(i)
+                if len(lst) > self._max_pos:
+                    del lst[0]
+        self._indexed_len = n
+
+    def propose(
+        self,
+        history: list[int],
+        *,
+        max_draft: int = 7,
+        d0_hint: int | None = None,
+        min_agree: int = 5,
+        min_verbatim: int = 6,
+    ) -> list[int]:
+        n = len(history)
+        if n < 4 or max_draft < 2:
+            return []
+        key = (history[n - 3], history[n - 2], history[n - 1])
+        positions = self._pos.get(key)
+        if not positions:
+            return []
+
+        # Trigger ONLY on high-precision matches so we never waste M=6..8 verify rows on false positives:
+        # (a) >=min_agree-gram match where MTP d0 agrees with cand0, OR (b) >=min_verbatim-gram verbatim match!
+        best_cand: list[int] = []
+        best_score = 0
+        for pos in reversed(positions):
+            if pos >= n - 1:
+                continue
+            end = min(pos + max_draft, n - 1)
+            cand_len = end - pos
+            if cand_len < 2:
+                continue
+            cand0 = history[pos]
+            mlen = 3
+            p_back = pos - 4
+            h_back = n - 4
+            while p_back >= 0 and h_back >= 0 and mlen < 12 and history[p_back] == history[h_back]:
+                mlen += 1
+                p_back -= 1
+                h_back -= 1
+            agrees = d0_hint is not None and cand0 == d0_hint
+            if (agrees and mlen >= min_agree) or mlen >= min_verbatim:
+                score = mlen * 16 + cand_len + (64 if agrees else 0)
+                if score > best_score:
+                    best_score = score
+                    best_cand = history[pos:end]
+        return best_cand
+
+
 class MtpDrafter:
-    """Native GLM-5.3-Flash `layers.45` Multi-Token Prediction drafter."""
+    """Native Qwen4 / GLM Multi-Token Prediction drafter."""
 
     def __init__(self, model: nn.Module):
         self.model = model
@@ -208,6 +275,22 @@ class MtpDrafter:
         self._pending_d0_logits: mx.array | None = None
         self._pending_d0_greedy: int | None = None
         self._pending_h: mx.array | None = None
+        self._pre_drafted: list[int] | None = None
+        # Drafter-only auto-expanding coarse vocab cap (target verify is always 100% full-vocab!).
+        # Starts at 98,304 (covers English/code/JSON/math) and auto-expands to full vocab on the
+        # first non-special token >= 98,304 (e.g. CJK/Cyrillic/Arabic).
+        coarse = getattr(model, "mtp_lm_head", None)
+        v_size = int(coarse.weight.shape[0]) if (coarse is not None and hasattr(coarse, "weight")) else 0
+        self._vocab_cap: int | None = 98304 if (v_size > 98304 and hasattr(model, "mtp_step_greedy")) else None
+
+    def _check_vocab_cap(self, tokens: list[int]) -> None:
+        cap = self._vocab_cap
+        if cap is None:
+            return
+        for t in tokens:
+            if cap <= t < 248000:
+                self._vocab_cap = None
+                return
 
     def init_from_prefill(
         self,
@@ -217,6 +300,8 @@ class MtpDrafter:
         *,
         greedy: bool = False,
     ) -> None:
+        self._check_vocab_cap(prompt_tokens)
+        self._check_vocab_cap([int(first_token)])
         next_ids = prompt_tokens[1:] + [int(first_token)]
         next_arr = mx.array([next_ids], dtype=mx.int32)
         logits, mtp_h = self.model.mtp_step(
@@ -265,34 +350,212 @@ class MtpDrafter:
         if num_draft_tokens == 1:
             return draft_tokens, draft_probs
 
-        # Snapshot MLA cache pointers (zero-copy) before speculative MTP chaining
-        saved_offset = self.mtp_cache.offset
-        saved_state = (self.mtp_cache[0], self.mtp_cache[1], self.mtp_cache[2])
+        # Snapshot MTP cache pointers (zero-copy) before speculative MTP chaining
+        if hasattr(self.mtp_cache, "snapshot"):
+            saved_snap = self.mtp_cache.snapshot()
+        else:
+            saved_snap = (self.mtp_cache.offset, self.mtp_cache[0], self.mtp_cache[1], self.mtp_cache[2])
 
-        h = self._pending_h
-        prev_tok = d0
-        for _ in range(1, num_draft_tokens):
-            logits_k, h = self.model.mtp_step(
-                h, mx.array([[prev_tok]], dtype=mx.int32), mtp_cache=self.mtp_cache, last_only=True
-            )
-            l1d = logits_k[0, -1, :]
-            if temp <= 0.0:
-                tok_arr = mx.argmax(l1d, axis=-1)
-                mx.eval(tok_arr, h)
-                prev_tok = int(tok_arr.item())
-            else:
+        if temp <= 0.0:
+            # Zero-sync greedy batch chaining: run all K-1 MTP steps inside ONE GPU graph!
+            tok_arrs: list[mx.array] = []
+            h = self._pending_h
+            prev_arr = mx.array([[d0]], dtype=mx.int32)
+            for _ in range(1, num_draft_tokens):
+                logits_k, h = self.model.mtp_step(
+                    h, prev_arr, mtp_cache=self.mtp_cache, last_only=True
+                )
+                tok_k = mx.argmax(logits_k[0, -1, :], axis=-1).astype(mx.int32)
+                tok_arrs.append(tok_k)
+                prev_arr = tok_k.reshape(1, 1)
+            stacked = mx.stack(tok_arrs)
+            mx.eval(stacked)
+            draft_tokens.extend(int(t) for t in np.asarray(stacked, dtype=np.int64).ravel().tolist())
+        else:
+            h = self._pending_h
+            prev_tok = d0
+            for _ in range(1, num_draft_tokens):
+                logits_k, h = self.model.mtp_step(
+                    h, mx.array([[prev_tok]], dtype=mx.int32), mtp_cache=self.mtp_cache, last_only=True
+                )
+                l1d = logits_k[0, -1, :]
                 pk = _logits_to_probs_np(l1d, temp, top_p)
                 prev_tok = _sample_from_probs(pk, rng)
                 assert draft_probs is not None
                 draft_probs.append(pk)
-            draft_tokens.append(prev_tok)
+                draft_tokens.append(prev_tok)
 
         # Restore MTP cache to exact pre-chain offset (before committing verified main-model states)
-        self.mtp_cache.offset = saved_offset
-        self.mtp_cache[0] = saved_state[0]
-        self.mtp_cache[1] = saved_state[1]
-        self.mtp_cache[2] = saved_state[2]
+        if hasattr(self.mtp_cache, "restore"):
+            self.mtp_cache.restore(saved_snap)
+        else:
+            self.mtp_cache.offset = saved_snap[0]
+            self.mtp_cache[0] = saved_snap[1]
+            self.mtp_cache[1] = saved_snap[2]
+            self.mtp_cache[2] = saved_snap[3]
         return draft_tokens, draft_probs
+
+    def on_verified_advance_only(
+        self,
+        verify_hidden: mx.array,
+        accepted_tokens: list[int],
+        next_token: int,
+        pre_drafted: list[int],
+    ) -> None:
+        """Advance MTP KV cache without running lm_head/step-2 (used on verbatim >=6-gram CC hits)."""
+        keep_n = len(accepted_tokens) + 1
+        h_keep = verify_hidden[:, :keep_n, :]
+        next_ids = [int(t) for t in accepted_tokens] + [int(next_token)]
+        self._check_vocab_cap(next_ids)
+        next_arr = mx.array([next_ids], dtype=mx.int32)
+        if hasattr(self.model, "mtp_advance_only"):
+            mtp_h = self.model.mtp_advance_only(h_keep, next_arr, mtp_cache=self.mtp_cache)
+        else:
+            _, mtp_h = self.model.mtp_step(h_keep, next_arr, mtp_cache=self.mtp_cache, last_only=True)
+        h_last = mtp_h[:, -1:, :]
+        mx.async_eval(h_last)
+        self._pending_h = h_last
+        self._pending_d0_greedy = None
+        self._pending_d0_logits = None
+        self._pre_drafted = pre_drafted
+
+    def on_verified_and_draft_greedy(
+        self,
+        verify_hidden: mx.array,
+        accepted_tokens: list[int],
+        next_token: int,
+        k_next: int,
+        *,
+        cc_index: "ContextCopyIndex | None" = None,
+        history_with_next: list[int] | None = None,
+        max_cc_draft: int = 7,
+        adaptive: bool = True,
+    ) -> None:
+        keep_n = len(accepted_tokens) + 1
+        h_keep = verify_hidden[:, :keep_n, :]
+        next_ids = [int(t) for t in accepted_tokens] + [int(next_token)]
+        self._check_vocab_cap(next_ids)
+        has_greedy = hasattr(self.model, "mtp_step_greedy")
+        if has_greedy and not adaptive:
+            d0_arr, mtp_h = self.model.mtp_step_greedy(
+                h_keep,
+                mx.array([next_ids], dtype=mx.int32),
+                mtp_cache=self.mtp_cache,
+                vocab_cap=self._vocab_cap,
+            )
+            h_last = mtp_h[:, -1:, :]
+            l0 = None
+        else:
+            logits, mtp_h = self.model.mtp_step(
+                h_keep, mx.array([next_ids], dtype=mx.int32), mtp_cache=self.mtp_cache, last_only=True
+            )
+            h_last = mtp_h[:, -1:, :]
+            l0 = logits[0, -1, :]
+            d0_arr = mx.argmax(l0, axis=-1).astype(mx.int32)
+
+        if adaptive and k_next >= 1 and l0 is not None:
+            # Compute top-1 probability p0 on GPU (1 vector op) to gate depth + verify ContextCopy
+            l0_f32 = l0.astype(mx.float32)
+            p0_arr = mx.exp(mx.max(l0_f32) - mx.logsumexp(l0_f32))
+            mx.eval(d0_arr, p0_arr, h_last)
+            d0 = int(np.asarray(d0_arr).item())
+            p0 = float(np.asarray(p0_arr).item())
+            self._pending_h = h_last
+            self._pending_d0_greedy = d0
+            self._pending_d0_logits = None
+
+            # 1. Zero-cost ContextCopy n-gram suffix proposal (verified by MTP d0 agreement or >=6-gram match!)
+            if cc_index is not None and history_with_next is not None and max_cc_draft >= 2:
+                cc_draft = cc_index.propose(history_with_next, max_draft=max_cc_draft, d0_hint=d0)
+                if cc_draft:
+                    self._pre_drafted = cc_draft
+                    return
+
+            # 2. Adaptive confidence-gated MTP depth:
+            #    p0 < 0.48 -> K=1 (skip wasted M=3/M=4 verify & extra MTP steps on uncertain tokens)
+            #    0.48 <= p0 < 0.82 -> K=2 (run 1 extra MTP step)
+            #    p0 >= 0.82 -> K=min(k_next, 3) (run 2 extra MTP steps in one fused GPU graph!)
+            if k_next <= 1 or p0 < 0.48:
+                self._pre_drafted = [d0]
+                return
+            eff_k = 2 if (k_next == 2 or p0 < 0.82) else min(k_next, 3)
+
+            if hasattr(self.mtp_cache, "snapshot"):
+                saved_snap = self.mtp_cache.snapshot()
+            else:
+                saved_snap = (self.mtp_cache.offset, self.mtp_cache[0], self.mtp_cache[1], self.mtp_cache[2])
+
+            tok_arrs: list[mx.array] = []
+            h = h_last
+            prev_arr = mx.array([[d0]], dtype=mx.int32)
+            for _ in range(1, eff_k):
+                logits_k, h = self.model.mtp_step(
+                    h, prev_arr, mtp_cache=self.mtp_cache, last_only=True
+                )
+                tok_k = mx.argmax(logits_k[0, -1, :], axis=-1).astype(mx.int32)
+                tok_arrs.append(tok_k)
+                prev_arr = tok_k.reshape(1, 1)
+
+            if hasattr(self.mtp_cache, "restore"):
+                self.mtp_cache.restore(saved_snap)
+            else:
+                self.mtp_cache.offset = saved_snap[0]
+                self.mtp_cache[0] = saved_snap[1]
+                self.mtp_cache[1] = saved_snap[2]
+                self.mtp_cache[2] = saved_snap[3]
+
+            stacked = mx.stack(tok_arrs)
+            mx.eval(stacked)
+            extra = [int(t) for t in np.asarray(stacked, dtype=np.int64).ravel().tolist()]
+            self._pre_drafted = [d0] + extra
+            return
+
+        if k_next <= 1:
+            mx.eval(d0_arr, h_last)
+            d0 = int(np.asarray(d0_arr).item())
+            self._pending_h = h_last
+            self._pending_d0_greedy = d0
+            self._pending_d0_logits = None
+            self._pre_drafted = [d0] if k_next == 1 else []
+            return
+
+        # Snapshot MTP cache (zero-copy) and chain steps 1..k_next-1 in the SAME GPU graph!
+        if hasattr(self.mtp_cache, "snapshot"):
+            saved_snap = self.mtp_cache.snapshot()
+        else:
+            saved_snap = (self.mtp_cache.offset, self.mtp_cache[0], self.mtp_cache[1], self.mtp_cache[2])
+
+        tok_arrs = [d0_arr]
+        h = h_last
+        prev_arr = d0_arr.reshape(1, 1)
+        for _ in range(1, k_next):
+            if has_greedy and not adaptive:
+                tok_k, h = self.model.mtp_step_greedy(
+                    h, prev_arr, mtp_cache=self.mtp_cache, vocab_cap=self._vocab_cap
+                )
+            else:
+                logits_k, h = self.model.mtp_step(
+                    h, prev_arr, mtp_cache=self.mtp_cache, last_only=True
+                )
+                tok_k = mx.argmax(logits_k[0, -1, :], axis=-1).astype(mx.int32)
+            tok_arrs.append(tok_k)
+            prev_arr = tok_k.reshape(1, 1)
+
+        if hasattr(self.mtp_cache, "restore"):
+            self.mtp_cache.restore(saved_snap)
+        else:
+            self.mtp_cache.offset = saved_snap[0]
+            self.mtp_cache[0] = saved_snap[1]
+            self.mtp_cache[1] = saved_snap[2]
+            self.mtp_cache[2] = saved_snap[3]
+
+        stacked = mx.stack(tok_arrs)
+        mx.eval(stacked, h_last)
+        drafts = [int(t) for t in np.asarray(stacked, dtype=np.int64).ravel().tolist()]
+        self._pending_h = h_last
+        self._pending_d0_greedy = drafts[0]
+        self._pending_d0_logits = None
+        self._pre_drafted = drafts
 
     def on_verified(
         self,
@@ -302,6 +565,7 @@ class MtpDrafter:
         *,
         greedy: bool = False,
     ) -> None:
+        self._pre_drafted = None
         keep_n = len(accepted_tokens) + 1
         h_keep = verify_hidden[:, :keep_n, :]
         next_ids = [int(t) for t in accepted_tokens] + [int(next_token)]
@@ -564,15 +828,23 @@ def stream_generate_speculative(
     prefill_step_size = 1024
 
     pos = reused_prefix
+    if use_mtp and mtp_drafter is not None:
+        mtp_drafter._check_vocab_cap(prompt_tokens)
     while pos < prompt_len:
         end = min(pos + prefill_step_size, prompt_len)
         chunk_ids = prompt_tokens[pos:end]
         chunk_arr = mx.array([chunk_ids], dtype=mx.int32)
+        chunk_np = np.asarray([chunk_ids], dtype=np.int64) if hasattr(model, "attach_ple_mmap") else None
         is_final_chunk = end == prompt_len
         if use_mtp:
             assert mtp_drafter is not None
             if is_final_chunk:
-                logits, chunk_hidden = model.forward_with_hidden(chunk_arr, cache=caches)
+                if chunk_np is not None:
+                    logits, chunk_hidden = model.forward_with_hidden(
+                        chunk_arr, cache=caches, input_ids_np=chunk_np, last_only=True
+                    )
+                else:
+                    logits, chunk_hidden = model.forward_with_hidden(chunk_arr, cache=caches)
                 last_logits = logits[0, -1, :]
                 if is_greedy:
                     first_arr = mx.argmax(last_logits, axis=-1)
@@ -581,6 +853,7 @@ def stream_generate_speculative(
                 else:
                     mx.eval(last_logits, chunk_hidden)
                     first_token = _sample_single(last_logits, temp, top_p, rng)
+                mtp_drafter._check_vocab_cap([first_token])
                 mtp_next_ids = prompt_tokens[pos + 1 : end] + [first_token]
                 # Feed final chunk hidden + next tokens into MTP cache
                 next_arr = mx.array([mtp_next_ids], dtype=mx.int32)
@@ -599,16 +872,36 @@ def stream_generate_speculative(
                     mx.eval(mtp_drafter._pending_d0_logits, mtp_drafter._pending_h)
             else:
                 # Intermediate chunk: advance both main cache and MTP cache without lm_head!
-                chunk_hidden = model.model.language_model(chunk_arr, cache=caches)
+                if hasattr(model, "forward_hidden"):
+                    chunk_hidden = (
+                        model.forward_hidden(chunk_arr, cache=caches, input_ids_np=chunk_np)
+                        if chunk_np is not None
+                        else model.forward_hidden(chunk_arr, cache=caches)
+                    )
+                else:
+                    chunk_hidden = model.model.language_model(chunk_arr, cache=caches)
                 mtp_next_ids = prompt_tokens[pos + 1 : end + 1]
-                next_embeds = model.model.language_model.embed_tokens(
-                    mx.array([mtp_next_ids], dtype=mx.int32)
-                ).astype(chunk_hidden.dtype)
-                _mh, _mn = model.mtp(chunk_hidden, next_embeds, cache=mtp_drafter.mtp_cache)
+                next_arr = mx.array([mtp_next_ids], dtype=mx.int32)
+                if hasattr(model, "mtp_advance_only"):
+                    _mn = model.mtp_advance_only(
+                        chunk_hidden, next_arr, mtp_cache=mtp_drafter.mtp_cache
+                    )
+                elif hasattr(model, "mtp_advance"):
+                    _mn = model.mtp_advance(chunk_hidden, next_arr, mtp_cache=mtp_drafter.mtp_cache)
+                else:
+                    next_embeds = model.model.language_model.embed_tokens(next_arr).astype(
+                        chunk_hidden.dtype
+                    )
+                    _mh, _mn = model.mtp(chunk_hidden, next_embeds, cache=mtp_drafter.mtp_cache)
                 mx.eval(chunk_hidden, _mn)
         else:
             if is_final_chunk:
-                logits = model(chunk_arr, cache=caches)
+                if chunk_np is not None and hasattr(model, "forward_with_hidden"):
+                    logits, _ = model.forward_with_hidden(
+                        chunk_arr, cache=caches, input_ids_np=chunk_np, last_only=True
+                    )
+                else:
+                    logits = model(chunk_arr, cache=caches)
                 last_logits = logits[0, -1, :]
                 if is_greedy:
                     first_arr = mx.argmax(last_logits, axis=-1)
@@ -618,7 +911,12 @@ def stream_generate_speculative(
                     mx.eval(last_logits)
                     first_token = _sample_single(last_logits, temp, top_p, rng)
             else:
-                _h = model.model.language_model(chunk_arr, cache=caches) if hasattr(model, "model") and hasattr(model.model, "language_model") else model(chunk_arr, cache=caches)
+                if chunk_np is not None and hasattr(model, "forward_hidden"):
+                    _h = model.forward_hidden(chunk_arr, cache=caches, input_ids_np=chunk_np)
+                elif hasattr(model, "model") and hasattr(model.model, "language_model"):
+                    _h = model.model.language_model(chunk_arr, cache=caches)
+                else:
+                    _h = model(chunk_arr, cache=caches)
                 mx.eval(_h)
         pos = end
 
@@ -650,6 +948,10 @@ def stream_generate_speculative(
         prefix_cache.mtp_last_next_tok = int(next_tok_for_mtp)
 
     cached_tokens_so_far: list[int] = list(prompt_tokens)
+    cc_index: ContextCopyIndex | None = None
+    if use_mtp and is_greedy:
+        cc_index = ContextCopyIndex()
+        cc_index.update(cached_tokens_so_far)
 
     # Emit first token (sampled from prefill)
     gen_start = time.perf_counter()
@@ -707,24 +1009,39 @@ def stream_generate_speculative(
             if ngram_drafter is not None:
                 draft_tokens = ngram_drafter.draft(k_req)
             elif mtp_drafter is not None:
-                draft_tokens, draft_probs = mtp_drafter.draft(k_req, temp, top_p, rng)
+                pre = getattr(mtp_drafter, "_pre_drafted", None)
+                if is_greedy and pre is not None:
+                    cap = max(0, remaining - 1)
+                    draft_tokens = pre[:cap]
+                    mtp_drafter._pre_drafted = None
+                else:
+                    draft_tokens, draft_probs = mtp_drafter.draft(k_req, temp, top_p, rng)
             elif ext_drafter is not None:
                 draft_tokens, draft_probs = ext_drafter.draft(k_req, temp, top_p, rng)
 
         if not draft_tokens:
             # Zero-overhead standard M=1 fallback on drafter miss
             inp = mx.array([[last_token]], dtype=mx.int32)
-            if use_mtp:
-                logits, h_step = model.forward_with_hidden(inp, cache=caches)
-                l1d = logits[0, -1, :]
-                mx.eval(l1d, h_step)
+            if use_mtp and is_greedy and hasattr(model, "forward_with_hidden_greedy"):
+                if hasattr(model, "attach_ple_mmap"):
+                    t_arr, h_step = model.forward_with_hidden_greedy(
+                        inp, cache=caches, input_ids_np=np.asarray([[last_token]], dtype=np.int64)
+                    )
+                else:
+                    t_arr, h_step = model.forward_with_hidden_greedy(inp, cache=caches)
+                mx.eval(t_arr, h_step)
+                next_token = int(t_arr[0].item())
             else:
-                logits = model(inp, cache=caches)
-                l1d = logits[0, -1, :]
-                mx.eval(l1d)
-                h_step = None
-
-            next_token = _sample_single(l1d, temp, top_p, rng)
+                if use_mtp:
+                    logits, h_step = model.forward_with_hidden(inp, cache=caches)
+                    l1d = logits[0, -1, :]
+                    mx.eval(l1d, h_step)
+                else:
+                    logits = model(inp, cache=caches)
+                    l1d = logits[0, -1, :]
+                    mx.eval(l1d)
+                    h_step = None
+                next_token = _sample_single(l1d, temp, top_p, rng)
             emitted = [next_token]
             cached_tokens_so_far.append(last_token)
             if ngram_drafter is not None:
@@ -741,19 +1058,43 @@ def stream_generate_speculative(
             verify_arr = mx.array([verify_ids], dtype=mx.int32)
 
             begin_verify(caches)
+            v_argmax_fast = None
             if use_mtp:
-                v_logits, v_hidden = model.forward_with_hidden(verify_arr, cache=caches)
+                if is_greedy and hasattr(model, "forward_with_hidden_greedy"):
+                    if hasattr(model, "attach_ple_mmap"):
+                        v_argmax_fast, v_hidden = model.forward_with_hidden_greedy(
+                            verify_arr,
+                            cache=caches,
+                            input_ids_np=np.asarray([verify_ids], dtype=np.int64),
+                        )
+                    else:
+                        v_argmax_fast, v_hidden = model.forward_with_hidden_greedy(
+                            verify_arr, cache=caches
+                        )
+                    v_logits = None
+                elif hasattr(model, "attach_ple_mmap"):
+                    v_logits, v_hidden = model.forward_with_hidden(
+                        verify_arr,
+                        cache=caches,
+                        input_ids_np=np.asarray([verify_ids], dtype=np.int64),
+                    )
+                else:
+                    v_logits, v_hidden = model.forward_with_hidden(verify_arr, cache=caches)
             else:
                 v_logits = model(verify_arr, cache=caches)
                 v_hidden = None
 
             if is_greedy:
-                v_argmax = mx.argmax(v_logits[0], axis=-1)
+                v_argmax = (
+                    v_argmax_fast
+                    if v_argmax_fast is not None
+                    else mx.argmax(v_logits[0], axis=-1).astype(mx.int32)
+                )
                 if v_hidden is not None:
                     mx.eval(v_argmax, v_hidden)
                 else:
                     mx.eval(v_argmax)
-                t_ids = v_argmax.tolist()
+                t_ids = np.asarray(v_argmax, dtype=np.int64).ravel().tolist()
                 accepted = []
                 next_token = int(t_ids[k])
                 for i in range(k):
@@ -793,7 +1134,50 @@ def stream_generate_speculative(
             if ngram_drafter is not None:
                 ngram_drafter.append(emitted)
             elif mtp_drafter is not None and v_hidden is not None:
-                mtp_drafter.on_verified(v_hidden, accepted, next_token, greedy=is_greedy)
+                next_rem = max_tokens - (gen_count + len(emitted))
+                next_k = min(num_draft_tokens, max(0, next_rem - 1))
+                if is_greedy and next_k > 0 and next_token not in eos_ids:
+                    cc_fast_hit = False
+                    hist_next: list[int] | None = None
+                    max_cc = 0
+                    if cc_index is not None:
+                        hist_next = cached_tokens_so_far + [next_token]
+                        cc_index.update(hist_next)
+                        max_cc = min(6, max(0, next_rem - 1))
+                        if max_cc >= 3:
+                            cc_verb = cc_index.propose(
+                                hist_next, max_draft=max_cc, d0_hint=None, min_verbatim=7
+                            )
+                            if cc_verb and len(cc_verb) >= 3:
+                                mtp_drafter.on_verified_advance_only(
+                                    v_hidden, accepted, next_token, cc_verb
+                                )
+                                cc_fast_hit = True
+                    if not cc_fast_hit:
+                        mtp_drafter.on_verified_and_draft_greedy(
+                            v_hidden,
+                            accepted,
+                            next_token,
+                            next_k,
+                            adaptive=False,
+                        )
+                        if (
+                            cc_index is not None
+                            and hist_next is not None
+                            and max_cc >= 3
+                            and mtp_drafter._pending_d0_greedy is not None
+                        ):
+                            cc_d = cc_index.propose(
+                                hist_next,
+                                max_draft=max_cc,
+                                d0_hint=mtp_drafter._pending_d0_greedy,
+                                min_agree=5,
+                                min_verbatim=7,
+                            )
+                            if cc_d and len(cc_d) > len(mtp_drafter._pre_drafted or []):
+                                mtp_drafter._pre_drafted = cc_d
+                else:
+                    mtp_drafter.on_verified(v_hidden, accepted, next_token, greedy=is_greedy)
             elif ext_drafter is not None:
                 ext_drafter.on_verified(k, accepted, next_token)
 
