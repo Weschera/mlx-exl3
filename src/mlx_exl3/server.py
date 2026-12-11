@@ -400,6 +400,7 @@ def create_app(
                 max_tokens=max_tokens,
                 temp=temperature,
                 top_p=top_p,
+                top_k=top_k,
                 mode=resolved_spec,
                 num_draft_tokens=num_draft_tokens,
                 draft_model=draft_model,

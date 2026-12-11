@@ -89,12 +89,34 @@ def _can_rollback_caches(caches: list[Any]) -> bool:
     return True
 
 
-def _logits_to_probs_np(logits_1d: mx.array, temp: float, top_p: float) -> np.ndarray:
-    """Convert 1D logits `(V,)` to a float32 probability vector with fast temperature + top-p."""
+def _logits_to_probs_np(
+    logits_1d: mx.array, temp: float, top_p: float, top_k: int | None = None
+) -> np.ndarray:
+    """Convert 1D logits `(V,)` to a float32 probability vector with fast temperature + top-k + top-p."""
     scaled = logits_1d.astype(mx.float32) / float(temp)
     probs = mx.softmax(scaled, axis=-1)
     mx.eval(probs)
     p = np.array(probs, dtype=np.float32)
+    tk = int(top_k) if (top_k is not None and top_k > 0) else 0
+    if 0 < tk < len(p):
+        idx = np.argpartition(-p, tk)[:tk]
+        vals = p[idx]
+        if 0.0 < top_p < 1.0:
+            sub_order = np.argsort(-vals)
+            idx = idx[sub_order]
+            vals = vals[sub_order]
+            total_k = float(vals.sum())
+            if total_k > 0.0:
+                vals_norm = vals / total_k
+                csum = np.cumsum(vals_norm)
+                keep = csum - vals_norm < top_p
+                keep[0] = True
+                idx = idx[keep]
+                vals = vals[keep]
+        filtered = np.zeros_like(p)
+        filtered[idx] = vals
+        total = float(filtered.sum())
+        return (filtered / total) if total > 0.0 else p
     if 0.0 < top_p < 1.0:
         # Fast O(V) top-256 partition handles >99.9% of cases without an expensive O(V log V) full sort
         k_fast = min(256, len(p) - 1)
@@ -142,12 +164,14 @@ def _sample_from_probs(
     return int(rng.choice(len(p), p=p))
 
 
-def _sample_single(logits_1d: mx.array, temp: float, top_p: float, rng: np.random.Generator) -> int:
+def _sample_single(
+    logits_1d: mx.array, temp: float, top_p: float, rng: np.random.Generator, top_k: int | None = None
+) -> int:
     if temp <= 0.0:
         tok = mx.argmax(logits_1d, axis=-1)
         mx.eval(tok)
         return int(tok.item())
-    probs = _logits_to_probs_np(logits_1d, temp, top_p)
+    probs = _logits_to_probs_np(logits_1d, temp, top_p, top_k=top_k)
     return _sample_from_probs(probs, rng)
 
 
@@ -324,6 +348,8 @@ class MtpDrafter:
         temp: float,
         top_p: float,
         rng: np.random.Generator,
+        *,
+        top_k: int | None = None,
     ) -> tuple[list[int], list[np.ndarray] | None]:
         if num_draft_tokens <= 0 or self._pending_h is None:
             return [], None
@@ -341,7 +367,7 @@ class MtpDrafter:
         else:
             if self._pending_d0_logits is None:
                 return [], None
-            p0 = _logits_to_probs_np(self._pending_d0_logits, temp, top_p)
+            p0 = _logits_to_probs_np(self._pending_d0_logits, temp, top_p, top_k=top_k)
             d0 = _sample_from_probs(p0, rng)
             assert draft_probs is not None
             draft_probs.append(p0)
@@ -379,7 +405,7 @@ class MtpDrafter:
                     h, mx.array([[prev_tok]], dtype=mx.int32), mtp_cache=self.mtp_cache, last_only=True
                 )
                 l1d = logits_k[0, -1, :]
-                pk = _logits_to_probs_np(l1d, temp, top_p)
+                pk = _logits_to_probs_np(l1d, temp, top_p, top_k=top_k)
                 prev_tok = _sample_from_probs(pk, rng)
                 assert draft_probs is not None
                 draft_probs.append(pk)
@@ -607,6 +633,8 @@ class DraftModelDrafter:
         temp: float,
         top_p: float,
         rng: np.random.Generator,
+        *,
+        top_k: int | None = None,
     ) -> tuple[list[int], list[np.ndarray] | None]:
         if num_draft_tokens <= 0:
             return [], None
@@ -621,7 +649,7 @@ class DraftModelDrafter:
                 mx.eval(l1d)
                 tok = int(mx.argmax(l1d, axis=-1).item())
             else:
-                pk = _logits_to_probs_np(l1d, temp, top_p)
+                pk = _logits_to_probs_np(l1d, temp, top_p, top_k=top_k)
                 tok = _sample_from_probs(pk, rng)
                 assert draft_probs is not None
                 draft_probs.append(pk)
@@ -660,6 +688,7 @@ def _verify_draft(
     temp: float,
     top_p: float,
     rng: np.random.Generator,
+    top_k: int | None = None,
 ) -> tuple[list[int], int]:
     """Exact greedy or Leviathan/Chen rejection-sampling verification.
 
@@ -682,7 +711,7 @@ def _verify_draft(
     # Stochastic lossless rejection sampling
     accepted = []
     for i in range(k):
-        p_t = _logits_to_probs_np(verify_logits[i], temp, top_p)
+        p_t = _logits_to_probs_np(verify_logits[i], temp, top_p, top_k=top_k)
         d_i = draft_tokens[i]
         if draft_probs is None:
             # Point-mass deterministic draft (N-gram): q(d_i) = 1
@@ -703,7 +732,7 @@ def _verify_draft(
                 return accepted, _sample_from_probs(residual, rng, fallback=p_t)
 
     # All K draft tokens accepted -> sample bonus token from verify_logits[k]
-    p_bonus = _logits_to_probs_np(verify_logits[k], temp, top_p)
+    p_bonus = _logits_to_probs_np(verify_logits[k], temp, top_p, top_k=top_k)
     return accepted, _sample_from_probs(p_bonus, rng)
 
 
@@ -742,6 +771,7 @@ def stream_generate_speculative(
     max_tokens: int = 256,
     temp: float = 0.0,
     top_p: float = 0.95,
+    top_k: int | None = None,
     mode: str = "auto",
     num_draft_tokens: int = 3,
     draft_model: nn.Module | None = None,
@@ -852,7 +882,7 @@ def stream_generate_speculative(
                     first_token = int(first_arr.item())
                 else:
                     mx.eval(last_logits, chunk_hidden)
-                    first_token = _sample_single(last_logits, temp, top_p, rng)
+                    first_token = _sample_single(last_logits, temp, top_p, rng, top_k=top_k)
                 mtp_drafter._check_vocab_cap([first_token])
                 mtp_next_ids = prompt_tokens[pos + 1 : end] + [first_token]
                 # Feed final chunk hidden + next tokens into MTP cache
@@ -909,7 +939,7 @@ def stream_generate_speculative(
                     first_token = int(first_arr.item())
                 else:
                     mx.eval(last_logits)
-                    first_token = _sample_single(last_logits, temp, top_p, rng)
+                    first_token = _sample_single(last_logits, temp, top_p, rng, top_k=top_k)
             else:
                 if chunk_np is not None and hasattr(model, "forward_hidden"):
                     _h = model.forward_hidden(chunk_arr, cache=caches, input_ids_np=chunk_np)
@@ -1015,9 +1045,11 @@ def stream_generate_speculative(
                     draft_tokens = pre[:cap]
                     mtp_drafter._pre_drafted = None
                 else:
-                    draft_tokens, draft_probs = mtp_drafter.draft(k_req, temp, top_p, rng)
+                    draft_tokens, draft_probs = mtp_drafter.draft(
+                        k_req, temp, top_p, rng, top_k=top_k
+                    )
             elif ext_drafter is not None:
-                draft_tokens, draft_probs = ext_drafter.draft(k_req, temp, top_p, rng)
+                draft_tokens, draft_probs = ext_drafter.draft(k_req, temp, top_p, rng, top_k=top_k)
 
         if not draft_tokens:
             # Zero-overhead standard M=1 fallback on drafter miss
@@ -1033,7 +1065,14 @@ def stream_generate_speculative(
                 next_token = int(t_arr[0].item())
             else:
                 if use_mtp:
-                    logits, h_step = model.forward_with_hidden(inp, cache=caches)
+                    if hasattr(model, "attach_ple_mmap"):
+                        logits, h_step = model.forward_with_hidden(
+                            inp,
+                            cache=caches,
+                            input_ids_np=np.asarray([[last_token]], dtype=np.int64),
+                        )
+                    else:
+                        logits, h_step = model.forward_with_hidden(inp, cache=caches)
                     l1d = logits[0, -1, :]
                     mx.eval(l1d, h_step)
                 else:
@@ -1041,7 +1080,7 @@ def stream_generate_speculative(
                     l1d = logits[0, -1, :]
                     mx.eval(l1d)
                     h_step = None
-                next_token = _sample_single(l1d, temp, top_p, rng)
+                next_token = _sample_single(l1d, temp, top_p, rng, top_k=top_k)
             emitted = [next_token]
             cached_tokens_so_far.append(last_token)
             if ngram_drafter is not None:
@@ -1115,6 +1154,7 @@ def stream_generate_speculative(
                     temp=temp,
                     top_p=top_p,
                     rng=rng,
+                    top_k=top_k,
                 )
             # If an accepted draft token is already EOS, truncate before commit so we never
             # commit post-EOS bonus tokens and always preserve an exact multi-turn prefix cache!
