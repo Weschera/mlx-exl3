@@ -89,6 +89,171 @@ def _can_rollback_caches(caches: list[Any]) -> bool:
     return True
 
 
+class _SparseProbs:
+    """Compact exact sparse probability distribution (`len <= 257` vs `248,320` dense vocab).
+
+    Eliminates 1 MB GPU->CPU transfers, CPU `np.argpartition` over 248K floats, and
+    248K-element `rng.choice` cumsums on every `temp > 0` speculative step while preserving
+    100% mathematically identical lossless rejection sampling.
+    """
+
+    __slots__ = ("ids", "probs", "_map")
+
+    def __init__(self, ids: np.ndarray, probs: np.ndarray):
+        self.ids = ids.astype(np.int64, copy=False)
+        self.probs = probs.astype(np.float32, copy=False)
+        self._map: dict[int, float] | None = None
+
+    def prob_of(self, token_id: int) -> float:
+        m = self._map
+        if m is None:
+            m = {int(t): float(p) for t, p in zip(self.ids.tolist(), self.probs.tolist())}
+            self._map = m
+        return m.get(int(token_id), 0.0)
+
+    def sample(self, rng: np.random.Generator) -> int:
+        p = self.probs
+        s = float(p.sum())
+        if s <= 0.0 or not np.isfinite(s):
+            return int(self.ids[int(np.argmax(p))])
+        if len(p) == 1:
+            return int(self.ids[0])
+        u = float(rng.random()) * s
+        acc = 0.0
+        for i in range(len(p) - 1):
+            acc += float(p[i])
+            if u < acc:
+                return int(self.ids[i])
+        return int(self.ids[-1])
+
+
+def _gpu_topk_prepare(
+    logits: mx.array,
+    temp: float,
+    top_p: float,
+    top_k: int | None = None,
+) -> tuple[str, mx.array, mx.array] | None:
+    """Build lazy GPU-side top-K extraction ops for `(V,)` or `(M, V)` logits.
+
+    Returns `(mode, top_idx, top_vals)` where `mode` is:
+      - `'topk'`: `top_vals` are raw fp32 logits for exact `top_k` (no full-vocab softmax needed!).
+      - `'topp'`: `top_vals` are exact log-probs (`scaled - logsumexp`) for top-257 candidates.
+      - `None`: full vocab needed (`top_k` unset and `top_p >= 1.0`).
+    """
+    v = int(logits.shape[-1])
+    tk = int(top_k) if (top_k is not None and top_k > 0) else 0
+    if 0 < tk < v:
+        f32 = logits.astype(mx.float32)
+        idx = mx.argpartition(-f32, kth=tk, axis=-1)[..., :tk].astype(mx.int32)
+        vals = mx.take_along_axis(f32, idx, axis=-1)
+        return ("topk", idx, vals)
+    if 0.0 < top_p < 1.0 and v > 257:
+        k_fast = 256
+        scaled = logits.astype(mx.float32) / float(temp)
+        lse = mx.logsumexp(scaled, axis=-1, keepdims=True)
+        idx = mx.argpartition(-scaled, kth=k_fast, axis=-1)[..., : k_fast + 1].astype(mx.int32)
+        logp = mx.take_along_axis(scaled, idx, axis=-1) - lse
+        return ("topp", idx, logp)
+    return None
+
+
+def _finish_sparse_probs_row(
+    mode: str,
+    idx_row: np.ndarray,
+    vals_row: np.ndarray,
+    temp: float,
+    top_p: float,
+) -> _SparseProbs | None:
+    """Convert one evaluated GPU top-K row (<=257 entries) into an exact `_SparseProbs` on CPU."""
+    if mode == "topk":
+        scaled = vals_row.astype(np.float32) / float(temp)
+        scaled = scaled - float(np.max(scaled))
+        ex = np.exp(scaled)
+        total = float(ex.sum())
+        probs = (ex / total) if (total > 0.0 and np.isfinite(total)) else np.full_like(ex, 1.0 / len(ex))
+        if 0.0 < top_p < 1.0:
+            order = np.argsort(-probs)
+            idx_row = idx_row[order]
+            probs = probs[order]
+            csum = np.cumsum(probs)
+            keep = csum - probs < top_p
+            keep[0] = True
+            idx_row = idx_row[keep]
+            probs = probs[keep]
+            s = float(probs.sum())
+            if s > 0.0:
+                probs = probs / s
+        return _SparseProbs(idx_row, probs)
+
+    # mode == "topp": vals_row are exact log-probabilities
+    probs = np.exp(vals_row.astype(np.float32))
+    if float(probs.sum()) < top_p:
+        return None  # ultra-flat distribution -> caller falls back to full vocab
+    order = np.argsort(-probs)
+    idx_row = idx_row[order]
+    probs = probs[order]
+    csum = np.cumsum(probs)
+    keep = csum - probs < top_p
+    keep[0] = True
+    idx_row = idx_row[keep]
+    probs = probs[keep]
+    s = float(probs.sum())
+    if s > 0.0:
+        probs = probs / s
+    return _SparseProbs(idx_row, probs)
+
+
+def _sparse_from_cand64(
+    ids64: np.ndarray,
+    scores64: np.ndarray,
+    temp: float,
+    top_p: float,
+    top_k: int | None = None,
+) -> _SparseProbs:
+    """Convert 64 exact-6bit rescored `(ids, logits)` into an exact `_SparseProbs` in ~3us."""
+    order = np.argsort(-scores64)
+    tk = int(top_k) if (top_k is not None and top_k > 0) else 0
+    if 0 < tk < len(order):
+        order = order[:tk]
+    ids = ids64[order]
+    vals = scores64[order].astype(np.float32)
+    scaled = vals / float(temp)
+    scaled = scaled - float(np.max(scaled))
+    ex = np.exp(scaled)
+    total = float(ex.sum())
+    probs = (ex / total) if (total > 0.0 and np.isfinite(total)) else np.full_like(ex, 1.0 / len(ex))
+    if 0.0 < top_p < 1.0:
+        csum = np.cumsum(probs)
+        keep = csum - probs < top_p
+        keep[0] = True
+        ids = ids[keep]
+        probs = probs[keep]
+        s = float(probs.sum())
+        if s > 0.0:
+            probs = probs / s
+    return _SparseProbs(ids, probs)
+
+
+def _logits_to_dist(
+    logits_1d: mx.array, temp: float, top_p: float, top_k: int | None = None
+) -> _SparseProbs | np.ndarray:
+    """Fast GPU-extracted `_SparseProbs` (160B transfer) with exact dense fallback."""
+    prep = _gpu_topk_prepare(logits_1d, temp, top_p, top_k=top_k)
+    if prep is not None:
+        mode, idx_mx, vals_mx = prep
+        mx.eval(idx_mx, vals_mx)
+        sp = _finish_sparse_probs_row(
+            mode,
+            np.asarray(idx_mx, dtype=np.int64),
+            np.asarray(vals_mx, dtype=np.float32),
+            temp,
+            top_p,
+        )
+        if sp is not None:
+            return sp
+    return _logits_to_probs_np(logits_1d, temp, top_p, top_k=top_k)
+
+
 def _logits_to_probs_np(
     logits_1d: mx.array, temp: float, top_p: float, top_k: int | None = None
 ) -> np.ndarray:
@@ -148,13 +313,17 @@ def _logits_to_probs_np(
 
 
 def _sample_from_probs(
-    probs: np.ndarray,
+    probs: np.ndarray | _SparseProbs,
     rng: np.random.Generator,
-    fallback: np.ndarray | None = None,
+    fallback: np.ndarray | _SparseProbs | None = None,
 ) -> int:
+    if isinstance(probs, _SparseProbs):
+        return probs.sample(rng)
     total = float(probs.sum())
     if total <= 0.0 or not np.isfinite(total):
         if fallback is not None:
+            if isinstance(fallback, _SparseProbs):
+                return fallback.sample(rng)
             fb_total = float(fallback.sum())
             if fb_total > 0.0 and np.isfinite(fb_total):
                 return int(rng.choice(len(fallback), p=fallback / fb_total))
@@ -171,8 +340,8 @@ def _sample_single(
         tok = mx.argmax(logits_1d, axis=-1)
         mx.eval(tok)
         return int(tok.item())
-    probs = _logits_to_probs_np(logits_1d, temp, top_p, top_k=top_k)
-    return _sample_from_probs(probs, rng)
+    dist = _logits_to_dist(logits_1d, temp, top_p, top_k=top_k)
+    return _sample_from_probs(dist, rng)
 
 
 class NgramDrafter:
@@ -297,6 +466,7 @@ class MtpDrafter:
         self.model = model
         self.mtp_cache = model.make_mtp_cache()
         self._pending_d0_logits: mx.array | None = None
+        self._pending_d0_dist: _SparseProbs | None = None
         self._pending_d0_greedy: int | None = None
         self._pending_h: mx.array | None = None
         self._pre_drafted: list[int] | None = None
@@ -350,12 +520,12 @@ class MtpDrafter:
         rng: np.random.Generator,
         *,
         top_k: int | None = None,
-    ) -> tuple[list[int], list[np.ndarray] | None]:
+    ) -> tuple[list[int], list[np.ndarray | _SparseProbs] | None]:
         if num_draft_tokens <= 0 or self._pending_h is None:
             return [], None
 
         draft_tokens: list[int] = []
-        draft_probs: list[np.ndarray] | None = [] if temp > 0.0 else None
+        draft_probs: list[np.ndarray | _SparseProbs] | None = [] if temp > 0.0 else None
 
         if temp <= 0.0:
             if self._pending_d0_greedy is not None:
@@ -365,15 +535,28 @@ class MtpDrafter:
             else:
                 return [], None
         else:
-            if self._pending_d0_logits is None:
+            if self._pending_d0_dist is not None:
+                p0: _SparseProbs | np.ndarray = self._pending_d0_dist
+            elif self._pending_d0_logits is not None:
+                p0 = _logits_to_dist(self._pending_d0_logits, temp, top_p, top_k=top_k)
+            else:
                 return [], None
-            p0 = _logits_to_probs_np(self._pending_d0_logits, temp, top_p, top_k=top_k)
             d0 = _sample_from_probs(p0, rng)
             assert draft_probs is not None
             draft_probs.append(p0)
         draft_tokens.append(d0)
 
         if num_draft_tokens == 1:
+            return draft_tokens, draft_probs
+
+        # Confidence-gated K for stochastic MTP: when d0's own draft prob is low (< 0.40),
+        # accepting both d0 and d1 is rare, so stop at K=1 to skip the 2nd MTP step & M=3 verify!
+        if (
+            temp > 0.0
+            and num_draft_tokens >= 2
+            and draft_probs
+            and _dist_prob_of(draft_probs[0], d0) < 0.40
+        ):
             return draft_tokens, draft_probs
 
         # Snapshot MTP cache pointers (zero-copy) before speculative MTP chaining
@@ -400,12 +583,30 @@ class MtpDrafter:
         else:
             h = self._pending_h
             prev_tok = d0
+            has_topk64 = hasattr(self.model, "mtp_step_topk64")
             for _ in range(1, num_draft_tokens):
-                logits_k, h = self.model.mtp_step(
-                    h, mx.array([[prev_tok]], dtype=mx.int32), mtp_cache=self.mtp_cache, last_only=True
+                next_arr = mx.array([[prev_tok]], dtype=mx.int32)
+                res64 = (
+                    self.model.mtp_step_topk64(h, next_arr, mtp_cache=self.mtp_cache)
+                    if has_topk64
+                    else None
                 )
-                l1d = logits_k[0, -1, :]
-                pk = _logits_to_probs_np(l1d, temp, top_p, top_k=top_k)
+                if res64 is not None:
+                    top_ids, q6_scores, h = res64
+                    mx.eval(top_ids, q6_scores, h)
+                    pk: _SparseProbs | np.ndarray = _sparse_from_cand64(
+                        np.asarray(top_ids, dtype=np.int64),
+                        np.asarray(q6_scores, dtype=np.float32),
+                        temp,
+                        top_p,
+                        top_k=top_k,
+                    )
+                else:
+                    logits_k, h = self.model.mtp_step(
+                        h, next_arr, mtp_cache=self.mtp_cache, last_only=True
+                    )
+                    l1d = logits_k[0, -1, :]
+                    pk = _logits_to_dist(l1d, temp, top_p, top_k=top_k)
                 prev_tok = _sample_from_probs(pk, rng)
                 assert draft_probs is not None
                 draft_probs.append(pk)
@@ -590,13 +791,33 @@ class MtpDrafter:
         next_token: int,
         *,
         greedy: bool = False,
+        temp: float = 0.0,
+        top_p: float = 0.95,
+        top_k: int | None = None,
     ) -> None:
         self._pre_drafted = None
         keep_n = len(accepted_tokens) + 1
         h_keep = verify_hidden[:, :keep_n, :]
         next_ids = [int(t) for t in accepted_tokens] + [int(next_token)]
+        next_arr = mx.array([next_ids], dtype=mx.int32)
+        if not greedy and temp > 0.0 and hasattr(self.model, "mtp_step_topk64"):
+            res64 = self.model.mtp_step_topk64(h_keep, next_arr, mtp_cache=self.mtp_cache)
+            if res64 is not None:
+                top_ids, q6_scores, mtp_h = res64
+                self._pending_h = mtp_h[:, -1:, :]
+                mx.eval(top_ids, q6_scores, self._pending_h)
+                self._pending_d0_dist = _sparse_from_cand64(
+                    np.asarray(top_ids, dtype=np.int64),
+                    np.asarray(q6_scores, dtype=np.float32),
+                    temp,
+                    top_p,
+                    top_k=top_k,
+                )
+                self._pending_d0_logits = None
+                self._pending_d0_greedy = None
+                return
         logits, mtp_h = self.model.mtp_step(
-            h_keep, mx.array([next_ids], dtype=mx.int32), mtp_cache=self.mtp_cache, last_only=True
+            h_keep, next_arr, mtp_cache=self.mtp_cache, last_only=True
         )
         self._pending_h = mtp_h[:, -1:, :]
         if greedy:
@@ -604,8 +825,27 @@ class MtpDrafter:
             mx.eval(d0_arr, self._pending_h)
             self._pending_d0_greedy = int(d0_arr.item())
             self._pending_d0_logits = None
+            self._pending_d0_dist = None
         else:
-            self._pending_d0_logits = logits[0, -1, :]
+            l1d = logits[0, -1, :]
+            prep = _gpu_topk_prepare(l1d, temp, top_p, top_k=top_k) if temp > 0.0 else None
+            if prep is not None:
+                mode, idx_mx, vals_mx = prep
+                mx.eval(idx_mx, vals_mx, self._pending_h)
+                sp = _finish_sparse_probs_row(
+                    mode,
+                    np.asarray(idx_mx, dtype=np.int64),
+                    np.asarray(vals_mx, dtype=np.float32),
+                    temp,
+                    top_p,
+                )
+                if sp is not None:
+                    self._pending_d0_dist = sp
+                    self._pending_d0_logits = None
+                    self._pending_d0_greedy = None
+                    return
+            self._pending_d0_dist = None
+            self._pending_d0_logits = l1d
             self._pending_d0_greedy = None
             mx.eval(self._pending_d0_logits, self._pending_h)
 
@@ -635,12 +875,12 @@ class DraftModelDrafter:
         rng: np.random.Generator,
         *,
         top_k: int | None = None,
-    ) -> tuple[list[int], list[np.ndarray] | None]:
+    ) -> tuple[list[int], list[np.ndarray | _SparseProbs] | None]:
         if num_draft_tokens <= 0:
             return [], None
 
         draft_tokens: list[int] = []
-        draft_probs: list[np.ndarray] | None = [] if temp > 0.0 else None
+        draft_probs: list[np.ndarray | _SparseProbs] | None = [] if temp > 0.0 else None
         tok = self._last_token
         for _ in range(num_draft_tokens):
             logits = self.model(mx.array([[tok]], dtype=mx.int32), cache=self.cache)
@@ -649,7 +889,7 @@ class DraftModelDrafter:
                 mx.eval(l1d)
                 tok = int(mx.argmax(l1d, axis=-1).item())
             else:
-                pk = _logits_to_probs_np(l1d, temp, top_p, top_k=top_k)
+                pk = _logits_to_dist(l1d, temp, top_p, top_k=top_k)
                 tok = _sample_from_probs(pk, rng)
                 assert draft_probs is not None
                 draft_probs.append(pk)
@@ -680,23 +920,68 @@ class DraftModelDrafter:
         self._last_token = int(next_token)
 
 
+def _dist_prob_of(dist: np.ndarray | _SparseProbs, token_id: int) -> float:
+    if isinstance(dist, _SparseProbs):
+        return dist.prob_of(token_id)
+    return float(dist[token_id])
+
+
+def _sample_residual(
+    p_t: np.ndarray | _SparseProbs,
+    q_i: np.ndarray | _SparseProbs | None,
+    d_i: int,
+    rng: np.random.Generator,
+) -> int:
+    if isinstance(p_t, _SparseProbs):
+        if q_i is None:
+            res_vals = np.array(
+                [0.0 if int(tid) == d_i else float(pv) for tid, pv in zip(p_t.ids.tolist(), p_t.probs.tolist())],
+                dtype=np.float32,
+            )
+        else:
+            res_vals = np.array(
+                [max(float(pv) - _dist_prob_of(q_i, int(tid)), 0.0) for tid, pv in zip(p_t.ids.tolist(), p_t.probs.tolist())],
+                dtype=np.float32,
+            )
+        res_sum = float(res_vals.sum())
+        if res_sum > 0.0 and np.isfinite(res_sum):
+            return _SparseProbs(p_t.ids, res_vals / res_sum).sample(rng)
+        return p_t.sample(rng)
+
+    if q_i is None:
+        residual = p_t.copy()
+        residual[d_i] = 0.0
+        return _sample_from_probs(residual, rng, fallback=p_t)
+
+    if isinstance(q_i, _SparseProbs):
+        residual = p_t.copy()
+        for tid, qv in zip(q_i.ids.tolist(), q_i.probs.tolist()):
+            residual[tid] = max(float(residual[tid]) - float(qv), 0.0)
+        return _sample_from_probs(residual, rng, fallback=p_t)
+
+    residual = np.maximum(p_t - q_i, 0.0)
+    return _sample_from_probs(residual, rng, fallback=p_t)
+
+
 def _verify_draft(
-    verify_logits: mx.array,
+    verify_logits: mx.array | None,
     draft_tokens: list[int],
-    draft_probs: list[np.ndarray] | None,
+    draft_probs: list[np.ndarray | _SparseProbs] | None,
     *,
     temp: float,
     top_p: float,
     rng: np.random.Generator,
     top_k: int | None = None,
+    target_dists: list[np.ndarray | _SparseProbs] | None = None,
 ) -> tuple[list[int], int]:
-    """Exact greedy or Leviathan/Chen rejection-sampling verification.
+    """Lossless speculative verification (greedy exact match or Leviathan et al. rejection sampling).
 
     `verify_logits` has shape `(K + 1, V)` for inputs `[last_tok, d_0, ..., d_{K-1}]`.
     Returns `(accepted_draft_tokens, next_token)`.
     """
     k = len(draft_tokens)
     if temp <= 0.0:
+        assert verify_logits is not None
         argmaxes = mx.argmax(verify_logits, axis=-1)
         mx.eval(argmaxes)
         t_ids = argmaxes.tolist()
@@ -711,28 +996,34 @@ def _verify_draft(
     # Stochastic lossless rejection sampling
     accepted = []
     for i in range(k):
-        p_t = _logits_to_probs_np(verify_logits[i], temp, top_p, top_k=top_k)
+        if target_dists is not None:
+            p_t: np.ndarray | _SparseProbs = target_dists[i]
+        else:
+            assert verify_logits is not None
+            p_t = _logits_to_dist(verify_logits[i], temp, top_p, top_k=top_k)
         d_i = draft_tokens[i]
+        p_d = _dist_prob_of(p_t, d_i)
         if draft_probs is None:
             # Point-mass deterministic draft (N-gram): q(d_i) = 1
-            if float(rng.random()) < float(p_t[d_i]):
+            if float(rng.random()) < p_d:
                 accepted.append(d_i)
             else:
-                residual = p_t.copy()
-                residual[d_i] = 0.0
-                return accepted, _sample_from_probs(residual, rng, fallback=p_t)
+                return accepted, _sample_residual(p_t, None, d_i, rng)
         else:
             q_i = draft_probs[i]
-            denom = max(float(q_i[d_i]), 1e-12)
-            accept_prob = min(1.0, float(p_t[d_i]) / denom)
+            denom = max(_dist_prob_of(q_i, d_i), 1e-12)
+            accept_prob = min(1.0, p_d / denom)
             if float(rng.random()) < accept_prob:
                 accepted.append(d_i)
             else:
-                residual = np.maximum(p_t - q_i, 0.0)
-                return accepted, _sample_from_probs(residual, rng, fallback=p_t)
+                return accepted, _sample_residual(p_t, q_i, d_i, rng)
 
     # All K draft tokens accepted -> sample bonus token from verify_logits[k]
-    p_bonus = _logits_to_probs_np(verify_logits[k], temp, top_p, top_k=top_k)
+    if target_dists is not None:
+        p_bonus: np.ndarray | _SparseProbs = target_dists[k]
+    else:
+        assert verify_logits is not None
+        p_bonus = _logits_to_dist(verify_logits[k], temp, top_p, top_k=top_k)
     return accepted, _sample_from_probs(p_bonus, rng)
 
 
@@ -898,6 +1189,7 @@ def stream_generate_speculative(
                     mtp_drafter._pending_d0_logits = None
                 else:
                     mtp_drafter._pending_d0_logits = m_logits[0, -1, :]
+                    mtp_drafter._pending_d0_dist = None
                     mtp_drafter._pending_d0_greedy = None
                     mx.eval(mtp_drafter._pending_d0_logits, mtp_drafter._pending_h)
             else:
@@ -1034,7 +1326,7 @@ def stream_generate_speculative(
         k_req = min(num_draft_tokens, max(0, remaining - 1))
 
         draft_tokens: list[int] = []
-        draft_probs: list[np.ndarray] | None = None
+        draft_probs: list[np.ndarray | _SparseProbs] | None = None
         if k_req > 0:
             if ngram_drafter is not None:
                 draft_tokens = ngram_drafter.draft(k_req)
@@ -1086,7 +1378,15 @@ def stream_generate_speculative(
             if ngram_drafter is not None:
                 ngram_drafter.append(emitted)
             elif mtp_drafter is not None and h_step is not None:
-                mtp_drafter.on_verified(h_step, [], next_token, greedy=is_greedy)
+                mtp_drafter.on_verified(
+                    h_step,
+                    [],
+                    next_token,
+                    greedy=is_greedy,
+                    temp=temp,
+                    top_p=top_p,
+                    top_k=top_k,
+                )
             elif ext_drafter is not None:
                 ext_drafter.on_verified(0, [], next_token)
         else:
@@ -1143,18 +1443,44 @@ def stream_generate_speculative(
                         next_token = int(t_ids[i])
                         break
             else:
-                if v_hidden is not None:
-                    mx.eval(v_logits, v_hidden)
-                else:
-                    mx.eval(v_logits)
+                assert v_logits is not None
+                v_l2d = v_logits[0]
+                prep = _gpu_topk_prepare(v_l2d, temp, top_p, top_k=top_k)
+                target_dists: list[np.ndarray | _SparseProbs] | None = None
+                if prep is not None:
+                    p_mode, p_idx_mx, p_vals_mx = prep
+                    if v_hidden is not None:
+                        mx.eval(p_idx_mx, p_vals_mx, v_hidden)
+                    else:
+                        mx.eval(p_idx_mx, p_vals_mx)
+                    idx_np = np.asarray(p_idx_mx, dtype=np.int64)
+                    vals_np = np.asarray(p_vals_mx, dtype=np.float32)
+                    dists_list: list[np.ndarray | _SparseProbs] = []
+                    all_sparse = True
+                    for row_i in range(k + 1):
+                        sp = _finish_sparse_probs_row(
+                            p_mode, idx_np[row_i], vals_np[row_i], temp, top_p
+                        )
+                        if sp is None:
+                            all_sparse = False
+                            break
+                        dists_list.append(sp)
+                    if all_sparse:
+                        target_dists = dists_list
+                if target_dists is None:
+                    if v_hidden is not None:
+                        mx.eval(v_logits, v_hidden)
+                    else:
+                        mx.eval(v_logits)
                 accepted, next_token = _verify_draft(
-                    v_logits[0],
+                    v_l2d,
                     draft_tokens,
                     draft_probs,
                     temp=temp,
                     top_p=top_p,
                     rng=rng,
                     top_k=top_k,
+                    target_dists=target_dists,
                 )
             # If an accepted draft token is already EOS, truncate before commit so we never
             # commit post-EOS bonus tokens and always preserve an exact multi-turn prefix cache!
@@ -1217,7 +1543,15 @@ def stream_generate_speculative(
                             if cc_d and len(cc_d) > len(mtp_drafter._pre_drafted or []):
                                 mtp_drafter._pre_drafted = cc_d
                 else:
-                    mtp_drafter.on_verified(v_hidden, accepted, next_token, greedy=is_greedy)
+                    mtp_drafter.on_verified(
+                        v_hidden,
+                        accepted,
+                        next_token,
+                        greedy=is_greedy,
+                        temp=temp,
+                        top_p=top_p,
+                        top_k=top_k,
+                    )
             elif ext_drafter is not None:
                 ext_drafter.on_verified(k, accepted, next_token)
 

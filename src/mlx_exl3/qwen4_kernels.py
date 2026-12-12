@@ -1738,6 +1738,7 @@ _QSA_SPARSE_ATTN_SOURCE = r"""
     threadgroup U sum_exp_scores[BN];
 
     int key_length = int(k_size[0]);
+    int kv_stride = int(keys_shape[2]);
     int Q_LEN = int(queries_shape[2]);
     int query_idx = int(row_idx % Q_LEN);
     int batch_head_idx = int(row_idx / Q_LEN);
@@ -1776,7 +1777,7 @@ _QSA_SPARSE_ATTN_SOURCE = r"""
         U score = -3.4028234663852886e38f;
         if (valid) {
             const device T* kptr =
-                keys + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_length +
+                keys + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * kv_stride +
                          key_pos) * D_SIZE) +
                 int(simd_lid) * qk_per_thread;
             score = 0;
@@ -1794,7 +1795,7 @@ _QSA_SPARSE_ATTN_SOURCE = r"""
 
         if (valid) {
             const device T* vptr =
-                values + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_length +
+                values + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * kv_stride +
                            key_pos) * D_SIZE) +
                 int(simd_lid) * v_per_thread;
             for (int j = 0; j < v_per_thread; ++j) {
@@ -1813,7 +1814,7 @@ _QSA_SPARSE_ATTN_SOURCE = r"""
     bool valid_tail = tail_pos < query_end && tail_pos < key_length;
     if (valid_tail) {
         const device T* kptr =
-            keys + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_length +
+            keys + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * kv_stride +
                      tail_pos) * D_SIZE) +
             int(simd_lid) * qk_per_thread;
         U score = 0;
@@ -1829,7 +1830,7 @@ _QSA_SPARSE_ATTN_SOURCE = r"""
         sum_exp_score = sum_exp_score * factor + exp_score;
 
         const device T* vptr =
-            values + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_length +
+            values + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * kv_stride +
                        tail_pos) * D_SIZE) +
             int(simd_lid) * v_per_thread;
         for (int j = 0; j < v_per_thread; ++j) {
@@ -1904,10 +1905,16 @@ def qsa_sparse_attention_metal(
     *,
     scale: float,
     block_size: int,
+    kv_len: int | None = None,
 ) -> mx.array:
-    """Fused Metal sparse block attention for QSA (`queries`: `(B, Hq, L, D)`, `keys/values`: `(B, Hkv, K, D)`)."""
+    """Fused Metal sparse block attention for QSA (`queries`: `(B, Hq, L, D)`, `keys/values`: `(B, Hkv, K_cap, D)`).
+
+    Pass pre-allocated contiguous `(B, Hkv, cap, D)` KV cache buffers directly with `kv_len = cache.offset`
+    so `mx.contiguous(keys)` / `mx.contiguous(values)` never copy the entire KV cache per decode step.
+    """
     b, hq, q_len, d = queries.shape
-    _, hkv, k_len, _ = keys.shape
+    _, hkv, kv_cap, _ = keys.shape
+    k_len = int(kv_cap) if kv_len is None else int(kv_len)
     topk_blocks = block_indices.shape[-1]
     selected_length = topk_blocks * block_size
     dtype = queries.dtype
@@ -1932,6 +1939,120 @@ def qsa_sparse_attention_metal(
         threadgroup=(32, 1, 32),
         output_shapes=[(b, hq, q_len, d)],
         output_dtypes=[dtype],
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Fused Metal QSA Indexer Scoring Kernel
+# Replaces fp16->fp32 cast + matmul + ReLU + head sum + causal mask (7 ops -> 1)
+# and reads directly from pre-allocated contiguous `blk_keys` (zero slice copy!)
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=16)
+def _get_qsa_indexer_score_kernel(h_idx: int, d_idx: int):
+    elems_per_lane = d_idx // 32
+    q_total = h_idx * d_idx
+    source = f"""
+        constexpr int H_IDX = {h_idx};
+        constexpr int D_IDX = {d_idx};
+        constexpr int E_PER_LANE = {elems_per_lane};
+        constexpr int Q_TOTAL = {q_total};
+        constexpr int NUM_WARPS = 8;
+        constexpr int BLOCKS_PER_WARP = 4;
+        constexpr int BLOCKS_PER_TG = NUM_WARPS * BLOCKS_PER_WARP;
+
+        uint tid = thread_position_in_threadgroup.x; // 0..255
+        uint warp = tid >> 5;                         // 0..7
+        uint lane = tid & 31u;                        // 0..31
+        uint tg_x = threadgroup_position_in_grid.x;
+        uint bs = threadgroup_position_in_grid.y;
+
+        int q_len = int(queries_shape[2]);
+        int b = int(bs) / q_len;
+        int s = int(bs) - b * q_len;
+        int num_blocks = int(n_blocks_arr[0]);
+        int blk_cap = int(blk_keys_shape[2]);
+        int comp_cnt = int(complete_counts[s]);
+        float scale_val = scale_arr[0];
+
+        threadgroup float q_sh[Q_TOTAL];
+        for (int idx = int(tid); idx < Q_TOTAL; idx += 256) {{
+            int h = idx / D_IDX;
+            int d = idx - h * D_IDX;
+            q_sh[idx] = float(queries[((b * H_IDX + h) * q_len + s) * D_IDX + d]);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int blk_base = int(tg_x) * BLOCKS_PER_TG;
+        const device T* k_batch = blk_keys + (b * blk_cap) * D_IDX;
+        device float* out_row = out + int(bs) * num_blocks;
+
+        for (int it = 0; it < BLOCKS_PER_WARP; ++it) {{
+            int blk = blk_base + it * NUM_WARPS + int(warp);
+            if (blk >= num_blocks) continue;
+            if (blk >= comp_cnt) {{
+                if (lane == 0u) out_row[blk] = -INFINITY;
+                continue;
+            }}
+            const device T* kptr = k_batch + blk * D_IDX + int(lane) * E_PER_LANE;
+            float kv[E_PER_LANE];
+            for (int c = 0; c < E_PER_LANE; ++c) {{
+                kv[c] = float(kptr[c]);
+            }}
+            float total = 0.0f;
+            for (int h = 0; h < H_IDX; ++h) {{
+                int q_off = h * D_IDX + int(lane) * E_PER_LANE;
+                float dot = 0.0f;
+                for (int c = 0; c < E_PER_LANE; ++c) {{
+                    dot += q_sh[q_off + c] * kv[c];
+                }}
+                dot = simd_sum(dot);
+                total += (dot > 0.0f) ? dot : 0.0f;
+            }}
+            if (lane == 0u) {{
+                out_row[blk] = total * scale_val;
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qsa_indexer_score_h{h_idx}_d{d_idx}",
+        input_names=["queries", "blk_keys", "complete_counts", "scale_arr", "n_blocks_arr"],
+        output_names=["out"],
+        source=source,
+    )
+
+
+def qsa_indexer_score_metal(
+    queries: mx.array,
+    blk_keys: mx.array,
+    complete_counts: mx.array,
+    *,
+    num_blocks: int,
+    scale: float,
+) -> mx.array:
+    """Fused FP16/BF16 QSA indexer block scoring (`sum_h ReLU(q_h @ k_blk^T) * scale` + causal mask).
+
+    Reads directly from the pre-allocated contiguous `blk_keys` buffer `(B, 1, blk_cap, D_idx)`
+    with zero slice copy and zero fp32 cast allocation.
+    """
+    b, h_idx, q_len, d_idx = (int(x) for x in queries.shape)
+    dtype = queries.dtype
+    n_tgs_x = (int(num_blocks) + 31) // 32
+    kernel = _get_qsa_indexer_score_kernel(h_idx, d_idx)
+    (out,) = kernel(
+        inputs=[
+            mx.contiguous(queries),
+            mx.contiguous(blk_keys),
+            mx.contiguous(complete_counts.astype(mx.int32)),
+            mx.array([scale], dtype=mx.float32),
+            mx.array([int(num_blocks)], dtype=mx.int32),
+        ],
+        template=[("T", dtype)],
+        grid=(n_tgs_x * 256, b * q_len, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(b, q_len, int(num_blocks))],
+        output_dtypes=[mx.float32],
     )
     return out
 
@@ -2275,6 +2396,47 @@ def qwen4_coarse_top_rescore_q6_metal(
     if return_prob:
         return tok_s, best_prob.reshape(())
     return tok_s
+
+
+def qwen4_coarse_top64_rescore_q6_metal(
+    c_logits: mx.array,
+    x_last: mx.array,
+    wq: mx.array,
+    sc: mx.array,
+    bi: mx.array,
+    *,
+    bias: mx.array | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Fused strided 64x2=128 coarse selection + direct 6-bit g64 rescore -> `(top_ids[128], q6_scores[128])`.
+
+    Skips Stage-1.5 narrowing (1 fewer Metal dispatch) and rescores all 128 strided candidates
+    with exact 6-bit `lm_head` weights in ~0.07ms (~20/20 top-20 recall, zero `mx.argpartition`
+    over 248K vocab) so `temp > 0` MTP drafting hits exact-6-bit acceptance at coarse-head speed.
+    """
+    num_tgs = 64
+    top_per_tg = 2
+    num_cand = num_tgs * top_per_tg  # 128
+    k1 = _get_coarse_strided_top2_kernel(num_tgs, top_per_tg)
+    (top_ids,) = k1(
+        inputs=[c_logits],
+        template=[("T", c_logits.dtype)],
+        grid=(num_tgs * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(num_cand,)],
+        output_dtypes=[mx.uint32],
+    )
+    x1d = x_last.reshape(-1)
+    k2 = _get_rescore_q6_g64_kernel(x1d.shape[0], x1d.dtype == mx.float16, bias is not None)
+    k2_in = [x1d, wq, sc, bi, top_ids] + ([bias] if bias is not None else [])
+    (scores,) = k2(
+        inputs=k2_in,
+        template=[("T", x1d.dtype)],
+        grid=(num_cand * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(num_cand,)],
+        output_dtypes=[mx.float32],
+    )
+    return top_ids.astype(mx.int32), scores
 
 
 @lru_cache(maxsize=8)

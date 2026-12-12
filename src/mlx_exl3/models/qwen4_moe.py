@@ -53,7 +53,9 @@ from ..kernels import (
 )
 from ..nn import EXL3Linear, EXL3SwitchLinear
 from ..qwen4_kernels import (
+    qsa_indexer_score_metal,
     qsa_sparse_attention_metal,
+    qwen4_coarse_top64_rescore_q6_metal,
     qwen4_coarse_top_rescore_q6_batch_metal,
     qwen4_coarse_top_rescore_q6_metal,
     qwen4_gdn_mega_fused_metal,
@@ -569,6 +571,24 @@ class EXL3TrellisMMapNGramEmbedding:
             head = self._num_heads - 1
         return (self._lut[states] * scale + self.head_bias_f32[head]).astype(np.float16)
 
+    def _decode_rows(self, rids: np.ndarray) -> np.ndarray:
+        """Vectorized batch trellis decode for `(M,)` row IDs -> `(M, row_width)` float16."""
+        raw = np.array(self._mm[rids], copy=True)  # (M, 1 + stream_words) uint16
+        scales = raw[:, :1].view(np.float16).astype(np.float32)  # (M, 1)
+        stream = raw[:, 1:].astype(np.uint32)  # (M, stream_words)
+        window = stream[:, self._w0] | (stream[:, self._w1] << np.uint32(16))
+        symbols = (window >> self._bit_shift[None, :]) & self._sym_mask
+        states = np.zeros((rids.shape[0], self.row_width), dtype=np.uint32)
+        for ridx, sh in self._roll_steps:
+            states |= symbols[:, ridx] << sh
+        states &= np.uint32(0xFFFF)
+        heads = np.clip(
+            np.searchsorted(self.head_offsets, rids, side="right") - 1,
+            0,
+            self._num_heads - 1,
+        )
+        return (self._lut[states] * scales + self.head_bias_f32[heads]).astype(np.float16)
+
     def lookup_np(self, row_ids: np.ndarray, out_dtype: mx.Dtype = mx.float16) -> mx.array:
         orig_shape = row_ids.shape
         flat_ids = row_ids.reshape(-1)
@@ -577,6 +597,8 @@ class EXL3TrellisMMapNGramEmbedding:
 
         cache = self._cache
         cache_limit = self.cache_rows
+        miss_positions: list[int] = []
+        miss_rids: list[int] = []
         for i in range(n):
             rid = int(flat_ids[i])
             hit = cache.get(rid)
@@ -584,13 +606,20 @@ class EXL3TrellisMMapNGramEmbedding:
                 out_f16[i] = hit
                 if cache_limit > 0:
                     cache.move_to_end(rid)
-                continue
-            row = self._decode_row(rid)
-            out_f16[i] = row
+            else:
+                miss_positions.append(i)
+                miss_rids.append(rid)
+
+        if miss_rids:
+            # Deduplicate misses so repeated n-grams in prefill/batch decode only once
+            uniq_rids, inv = np.unique(np.asarray(miss_rids, dtype=np.int64), return_inverse=True)
+            decoded_uniq = self._decode_rows(uniq_rids)
+            out_f16[miss_positions] = decoded_uniq[inv]
             if cache_limit > 0:
-                cache[rid] = row
-                if len(cache) > cache_limit:
-                    cache.popitem(last=False)
+                for u_idx, rid_val in enumerate(uniq_rids.tolist()):
+                    cache[rid_val] = decoded_uniq[u_idx]
+                    if len(cache) > cache_limit:
+                        cache.popitem(last=False)
 
         arr = mx.array(out_f16.reshape(*orig_shape, self.row_width))
         return arr.astype(out_dtype) if out_dtype != mx.float16 else arr
@@ -661,25 +690,37 @@ class Qwen4QSACache(ArraysCache):
     """Pre-allocated KV + QSA compressed-indexer cache with O(1) rollback & MTP snapshot."""
 
     step: int = 256
+    max_step: int = 4096
 
     def __init__(self, compress_ratio: int = 4):
         super().__init__(size=4)
         # self[0]: keys (B, Hkv, cap, D)
         # self[1]: values (B, Hkv, cap, D)
         # self[2]: raw_idx_keys (B, cap, D_idx)
-        # self[3]: idx_block_keys (B, 1, num_blocks, D_idx)
+        # self[3]: idx_block_keys (B, 1, blk_cap, D_idx)
         self.offset: int = 0
+        self.blk_offset: int = 0
         self.compress_ratio = compress_ratio
+
+    @classmethod
+    def _next_cap(cls, cur_cap: int, needed: int, min_step: int = 256, max_step: int = 4096) -> int:
+        if cur_cap <= 0:
+            return ((needed + min_step - 1) // min_step) * min_step
+        chunk = min(max(min_step, cur_cap), max_step)
+        target = max(needed, cur_cap + chunk)
+        return ((target + min_step - 1) // min_step) * min_step
 
     def update_kv(self, keys: mx.array, values: mx.array) -> tuple[mx.array, mx.array]:
         prev = self.offset
         b, hkv, s, d = keys.shape
         if self[0] is None or (prev + s) > self[0].shape[2]:
-            n_steps = (self.step + s - 1) // self.step
-            new_k = mx.zeros((b, hkv, n_steps * self.step, d), dtype=keys.dtype)
-            new_v = mx.zeros((b, hkv, n_steps * self.step, d), dtype=values.dtype)
+            cur_cap = self[0].shape[2] if self[0] is not None else 0
+            new_cap = self._next_cap(cur_cap, prev + s, self.step, self.max_step)
+            add_steps = new_cap - prev
+            new_k = mx.zeros((b, hkv, add_steps, d), dtype=keys.dtype)
+            new_v = mx.zeros((b, hkv, add_steps, d), dtype=values.dtype)
             if self[0] is not None:
-                if prev % self.step != 0:
+                if prev < self[0].shape[2]:
                     self[0] = self[0][..., :prev, :]
                     self[1] = self[1][..., :prev, :]
                 self[0] = mx.concatenate([self[0], new_k], axis=2)
@@ -695,16 +736,42 @@ class Qwen4QSACache(ArraysCache):
         b, s, d = raw_k.shape
         new_end = prev_offset + s
         if self[2] is None or new_end > self[2].shape[1]:
-            n_steps = (self.step + s - 1) // self.step
-            new_buf = mx.zeros((b, n_steps * self.step, d), dtype=raw_k.dtype)
+            cur_cap = self[2].shape[1] if self[2] is not None else 0
+            new_cap = self._next_cap(cur_cap, new_end, self.step, self.max_step)
+            add_steps = new_cap - prev_offset
+            new_buf = mx.zeros((b, add_steps, d), dtype=raw_k.dtype)
             if self[2] is not None:
-                if prev_offset % self.step != 0:
+                if prev_offset < self[2].shape[1]:
                     self[2] = self[2][:, :prev_offset, :]
                 self[2] = mx.concatenate([self[2], new_buf], axis=1)
             else:
                 self[2] = new_buf
         self[2][:, prev_offset:new_end, :] = raw_k
         return self[2][:, :new_end, :]
+
+    def update_blk_keys(
+        self, pooled: mx.array | None, first_new: int, max_complete: int
+    ) -> tuple[mx.array | None, int]:
+        """Append compressed indexer blocks in-place into pre-allocated contiguous `self[3]`."""
+        if pooled is not None and max_complete > first_new:
+            b, _, _, d = pooled.shape
+            if self[3] is None or max_complete > self[3].shape[2]:
+                cur_cap = self[3].shape[2] if self[3] is not None else 0
+                new_cap = self._next_cap(cur_cap, max_complete, 64, 1024)
+                add_blks = new_cap - first_new
+                new_buf = mx.zeros((b, 1, add_blks, d), dtype=pooled.dtype)
+                if self[3] is not None and first_new > 0:
+                    prefix = (
+                        self[3][:, :, :first_new, :] if first_new < self[3].shape[2] else self[3]
+                    )
+                    self[3] = mx.concatenate([prefix, new_buf], axis=2)
+                else:
+                    self[3] = new_buf
+            self[3][:, :, first_new:max_complete, :] = pooled
+            self.blk_offset = max_complete
+        elif self[3] is not None and self.blk_offset > max_complete:
+            self.blk_offset = max_complete
+        return self[3], self.blk_offset
 
     def begin_speculative_verify(self) -> None:
         pass
@@ -713,25 +780,23 @@ class Qwen4QSACache(ArraysCache):
         trim_n = total_steps - keep_steps
         if trim_n > 0:
             self.offset = max(0, self.offset - trim_n)
-            if self[3] is not None:
-                max_blk = self.offset // self.compress_ratio
-                if self[3].shape[2] > max_blk:
-                    self[3] = self[3][:, :, :max_blk, :]
+            max_blk = self.offset // self.compress_ratio
+            if self.blk_offset > max_blk:
+                self.blk_offset = max_blk
 
     def trim(self, n: int) -> int:
         n = min(self.offset, n)
         self.offset -= n
-        if self[3] is not None:
-            max_blk = self.offset // self.compress_ratio
-            if self[3].shape[2] > max_blk:
-                self[3] = self[3][:, :, :max_blk, :]
+        max_blk = self.offset // self.compress_ratio
+        if self.blk_offset > max_blk:
+            self.blk_offset = max_blk
         return n
 
     def snapshot(self) -> tuple[Any, ...]:
-        return (self.offset, self[0], self[1], self[2], self[3])
+        return (self.offset, self.blk_offset, self[0], self[1], self[2], self[3])
 
     def restore(self, snap: tuple[Any, ...]) -> None:
-        self.offset, self[0], self[1], self[2], self[3] = snap
+        self.offset, self.blk_offset, self[0], self[1], self[2], self[3] = snap
 
 
 # ---------------------------------------------------------------------------
@@ -1734,28 +1799,31 @@ class Qwen4QSAIndexer(nn.Module):
 
         q_raw = qk[:, :, : self.n_heads, :]
 
-        # Incremental block compression: only summarize newly completed blocks
-        cached_blk = cache[3] if cache is not None else None
-        first_new = cached_blk.shape[2] if cached_blk is not None else 0
-        if max_complete_blocks > first_new:
-            start_tok = first_new * self.compress_ratio
+        # Incremental block compression: only summarize newly completed blocks into pre-allocated buffer
+        if cache is not None:
+            first_new = cache.blk_offset if cache[3] is not None else 0
+            pooled = None
+            if max_complete_blocks > first_new:
+                start_tok = first_new * self.compress_ratio
+                end_tok = max_complete_blocks * self.compress_ratio
+                new_k = all_k[:, start_tok:end_tok, :].reshape(
+                    b, max_complete_blocks - first_new, self.compress_ratio, self.head_dim
+                )
+                pooled = mx.mean(new_k.astype(mx.float32), axis=2).astype(all_k.dtype)
+                pooled = self.k_layernorm(pooled)[:, None, :, :]  # (B, 1, new_B, D_idx)
+                blk_pos = mx.arange(first_new, max_complete_blocks, dtype=mx.int32) * self.compress_ratio
+                pooled = _apply_partial_rope_positions(pooled, blk_pos, self.rotary_dim, self.rope_theta)
+            blk_keys_buf, _ = cache.update_blk_keys(pooled, first_new, max_complete_blocks)
+            assert blk_keys_buf is not None
+        else:
             end_tok = max_complete_blocks * self.compress_ratio
-            new_k = all_k[:, start_tok:end_tok, :].reshape(
-                b, max_complete_blocks - first_new, self.compress_ratio, self.head_dim
+            new_k = all_k[:, :end_tok, :].reshape(
+                b, max_complete_blocks, self.compress_ratio, self.head_dim
             )
             pooled = mx.mean(new_k.astype(mx.float32), axis=2).astype(all_k.dtype)
-            pooled = self.k_layernorm(pooled)[:, None, :, :]  # (B, 1, new_B, D_idx)
-            blk_pos = mx.arange(first_new, max_complete_blocks, dtype=mx.int32) * self.compress_ratio
-            pooled = _apply_partial_rope_positions(pooled, blk_pos, self.rotary_dim, self.rope_theta)
-            if cached_blk is not None and first_new > 0:
-                blk_keys = mx.concatenate([cached_blk, pooled], axis=2)
-            else:
-                blk_keys = pooled
-            if cache is not None:
-                cache[3] = blk_keys
-        else:
-            assert cached_blk is not None
-            blk_keys = cached_blk
+            pooled = self.k_layernorm(pooled)[:, None, :, :]
+            blk_pos = mx.arange(0, max_complete_blocks, dtype=mx.int32) * self.compress_ratio
+            blk_keys_buf = _apply_partial_rope_positions(pooled, blk_pos, self.rotary_dim, self.rope_theta)
 
         q = self.q_layernorm(q_raw).transpose(0, 2, 1, 3)  # (B, H_idx, S, D_idx)
         q = mx.fast.rope(
@@ -1767,15 +1835,30 @@ class Qwen4QSAIndexer(nn.Module):
             offset=prev_offset,
         )
 
-        # Score blocks in FP32: sum_h(ReLU(Q @ K_blk^T)) / sqrt(D_idx)
-        scores = q.astype(mx.float32) @ blk_keys.astype(mx.float32).transpose(0, 1, 3, 2)
-        scores = mx.sum(mx.maximum(scores, 0.0), axis=1) * (self.head_dim ** -0.5)  # (B, S, num_blk)
+        if s == 1:
+            end_pos = prev_offset + 1
+            query_ends = mx.array([end_pos], dtype=mx.int32)
+            complete_counts = mx.array([end_pos // self.compress_ratio], dtype=mx.int32)
+        else:
+            query_ends = prev_offset + mx.arange(s, dtype=mx.int32) + 1
+            complete_counts = query_ends // self.compress_ratio
 
-        query_ends = prev_offset + mx.arange(s, dtype=mx.int32) + 1
-        complete_counts = query_ends // self.compress_ratio
-        blk_ids = mx.arange(max_complete_blocks, dtype=mx.int32)
-        valid_mask = blk_ids[None, :] < complete_counts[:, None]
-        scores = mx.where(valid_mask[None, :, :], scores, -mx.inf)
+        # Fused Metal scoring directly from fp16/bf16 pre-allocated blk_keys_buf (zero slice/fp32 copy!)
+        if self.head_dim % 32 == 0 and blk_keys_buf.dtype in (mx.float16, mx.bfloat16):
+            scores = qsa_indexer_score_metal(
+                q,
+                blk_keys_buf,
+                complete_counts,
+                num_blocks=max_complete_blocks,
+                scale=self.head_dim ** -0.5,
+            )
+        else:
+            blk_slice = blk_keys_buf[:, :, :max_complete_blocks, :]
+            scores = q.astype(mx.float32) @ blk_slice.astype(mx.float32).transpose(0, 1, 3, 2)
+            scores = mx.sum(mx.maximum(scores, 0.0), axis=1) * (self.head_dim ** -0.5)
+            blk_ids = mx.arange(max_complete_blocks, dtype=mx.int32)
+            valid_mask = blk_ids[None, :] < complete_counts[:, None]
+            scores = mx.where(valid_mask[None, :, :], scores, -mx.inf)
 
         sel = mx.argpartition(scores, kth=-self.block_topk, axis=-1)[..., -self.block_topk :].astype(
             mx.int32
@@ -1967,15 +2050,27 @@ class Qwen4Attention(nn.Module):
             attn_out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
         else:
             sel_blocks, query_ends = selection
-            attn_out = qsa_sparse_attention_metal(
-                q,
-                k,
-                v,
-                sel_blocks,
-                query_ends,
-                scale=self.scale,
-                block_size=self.indexer.compress_ratio,
-            )
+            if cache is not None and cache[0] is not None and cache[1] is not None:
+                attn_out = qsa_sparse_attention_metal(
+                    q,
+                    cache[0],
+                    cache[1],
+                    sel_blocks,
+                    query_ends,
+                    scale=self.scale,
+                    block_size=self.indexer.compress_ratio,
+                    kv_len=cache.offset,
+                )
+            else:
+                attn_out = qsa_sparse_attention_metal(
+                    q,
+                    k,
+                    v,
+                    sel_blocks,
+                    query_ends,
+                    scale=self.scale,
+                    block_size=self.indexer.compress_ratio,
+                )
 
         attn_out = _qsa_gate_out(attn_out, gate)
         return self.o_proj(attn_out)
@@ -2635,6 +2730,48 @@ class Qwen4MoeModel(nn.Module):
         if self.mtp_lm_head is not None:
             return self.mtp_lm_head(proj_in), next_streams
         return self.project_logits(proj_in), next_streams
+
+    def mtp_step_topk64(
+        self,
+        hidden_states: mx.array,
+        next_tokens: mx.array,
+        mtp_cache: Qwen4QSACache | None = None,
+    ) -> tuple[mx.array, mx.array, mx.array] | None:
+        """Run MTP layer + coarse-to-fine exact-6bit top-64 rescore -> `(top_ids[64], q6_scores[64], next_streams)`.
+
+        Returns `None` if this checkpoint does not have a 6-bit g64 `lm_head` + coarse `mtp_lm_head`,
+        in which case callers fall back cleanly to `mtp_step()`.
+        """
+        if self.mtp is None:
+            return None
+        coarse_head = self.mtp_lm_head
+        exact_head = self.lm_head
+        if (
+            coarse_head is None
+            or self.args.tie_word_embeddings
+            or not isinstance(exact_head, nn.QuantizedLinear)
+            or exact_head.bits != 6
+            or exact_head.group_size != 64
+            or exact_head.biases is None
+            or self.args.hidden_size != 2048
+        ):
+            return None
+        next_embeds = self.model.language_model.embed_tokens(next_tokens).astype(mx.float16)
+        next_streams, x_last = self.mtp(
+            hidden_states, next_embeds, cache=mtp_cache, collapse_last_only=True
+        )
+        assert x_last is not None
+        c_logits = coarse_head(x_last)[0, 0, :]  # (V,)
+        bias_arr = exact_head["bias"] if "bias" in exact_head else None
+        top_ids, q6_scores = qwen4_coarse_top64_rescore_q6_metal(
+            c_logits,
+            x_last,
+            exact_head.weight,
+            exact_head.scales,
+            exact_head.biases,
+            bias=bias_arr,
+        )
+        return top_ids, q6_scores, next_streams
 
     def mtp_step_greedy(
         self,
