@@ -375,6 +375,227 @@ class GGUFIQ4NLMMapNGramEmbedding:
         return arr.astype(out_dtype) if out_dtype != mx.float16 else arr
 
 
+_EXL3_NGRAM_MUL1_LUT_F32: np.ndarray | None = None
+
+
+def _exl3_ngram_mul1_lut_f32() -> np.ndarray:
+    """Bit-exact 65536-entry `mul1` fp16 codebook matching ExLlamaV3 `ngram_codec.mul1_codebook`."""
+    global _EXL3_NGRAM_MUL1_LUT_F32
+    if _EXL3_NGRAM_MUL1_LUT_F32 is None:
+        s = np.arange(65536, dtype=np.uint64)
+        prod = (s * np.uint64(0x83DCD12D)) & np.uint64(0xFFFFFFFF)
+        bsum = (
+            (prod & np.uint64(255))
+            + ((prod >> np.uint64(8)) & np.uint64(255))
+            + ((prod >> np.uint64(16)) & np.uint64(255))
+            + ((prod >> np.uint64(24)) & np.uint64(255))
+        )
+        h = (np.uint64(1024) + bsum).astype(np.float32)
+        k_inv = np.array([0x1EEE], dtype=np.uint16).view(np.float16).astype(np.float32)[0]
+        k_bias = np.array([0xC931], dtype=np.uint16).view(np.float16).astype(np.float32)[0]
+        _EXL3_NGRAM_MUL1_LUT_F32 = (h * k_inv + k_bias).astype(np.float16).astype(np.float32)
+    return _EXL3_NGRAM_MUL1_LUT_F32
+
+
+class EXL3TrellisMMapNGramEmbedding:
+    """Zero-copy `np.memmap` reader for ExLlamaV3 `exl3_ngram_trellis` safetensors tables.
+
+    Natively decodes the compact `~9.8 GB` `K=4` (or any `K=1..8`) tail-biting `mul1`
+    trellis n-gram table written by ExLlamaV3 v1.7.1+ (`convert.py -ngb K` /
+    `util/convert_ngram.py`), matching `NgramTableReader.dequant()` bit-for-bit.
+    """
+
+    def __init__(
+        self,
+        mm: np.memmap,
+        *,
+        k_bits: int,
+        row_width: int,
+        head_bias: np.ndarray,
+        head_offsets: np.ndarray,
+        head_vocab_sizes: np.ndarray | None = None,
+        layer_multipliers: np.ndarray | None = None,
+        cache_rows: int = 65536,
+    ):
+        self._mm = mm
+        self.k_bits = int(k_bits)
+        self.row_count = int(mm.shape[0])
+        self.row_width = int(row_width)
+        self.head_bias_f32 = np.asarray(head_bias, dtype=np.float16).astype(np.float32)
+        self.head_offsets = np.asarray(head_offsets, dtype=np.int64)
+        self.head_vocab_sizes = (
+            np.asarray(head_vocab_sizes, dtype=np.int64) if head_vocab_sizes is not None else None
+        )
+        self.layer_multipliers = (
+            np.asarray(layer_multipliers, dtype=np.int64) if layer_multipliers is not None else None
+        )
+        self._num_heads = int(self.head_offsets.shape[0])
+        self._lut = _exl3_ngram_mul1_lut_f32()
+        self.cache_rows = cache_rows
+        self._cache: OrderedDict[int, np.ndarray] = OrderedDict()
+
+        # Precompute ring unpack indices once for fast per-row vectorized decode
+        stream_words = int(mm.shape[1]) - 1
+        bit = np.arange(self.row_width, dtype=np.int64) * self.k_bits
+        self._w0 = bit >> 4
+        self._w1 = (self._w0 + 1) % stream_words
+        self._bit_shift = (bit & 15).astype(np.uint32)
+        self._sym_mask = np.uint32((1 << self.k_bits) - 1)
+        n_steps = (15 + self.k_bits) // self.k_bits
+        base_idx = np.arange(self.row_width, dtype=np.int64)
+        self._roll_steps = [
+            ((base_idx - j) % self.row_width, np.uint32(j * self.k_bits))
+            for j in range(n_steps)
+        ]
+
+    @classmethod
+    def from_safetensors(
+        cls,
+        sf_path: Path,
+        *,
+        key_prefix: str | None = None,
+        row_width: int | None = None,
+        cache_rows: int = 65536,
+    ) -> EXL3TrellisMMapNGramEmbedding | None:
+        if not sf_path.exists() or not sf_path.is_file():
+            return None
+        try:
+            with open(sf_path, "rb") as f:
+                raw_len = f.read(8)
+                if len(raw_len) < 8:
+                    return None
+                hlen = struct.unpack("<Q", raw_len)[0]
+                if hlen <= 0 or hlen > 64 * 1024 * 1024:
+                    return None
+                header = json.loads(f.read(hlen))
+        except Exception:
+            return None
+
+        meta = header.pop("__metadata__", None)
+        if not isinstance(meta, dict) or meta.get("format") != "exl3_ngram_trellis":
+            return None
+
+        k_bits = int(meta["K"])
+        meta_dim = int(meta.get("row_dim", 160))
+        if row_width is not None and meta_dim != row_width:
+            return None
+        data_base = 8 + hlen
+
+        entries = header
+        if key_prefix is not None:
+            matched = {k: v for k, v in header.items() if k.startswith(key_prefix + ".")}
+            if matched:
+                entries = matched
+
+        def _resolve(suffix: str) -> str | None:
+            keys = [k for k in entries if k.endswith(suffix)]
+            return keys[0] if len(keys) == 1 else None
+
+        def _read_small(suffix: str, dtype: Any) -> np.ndarray | None:
+            k = _resolve(suffix)
+            if k is None:
+                return None
+            info = entries[k]
+            s0, s1 = info["data_offsets"]
+            with open(sf_path, "rb") as f:
+                f.seek(data_base + s0)
+                raw = f.read(s1 - s0)
+            return np.frombuffer(raw, dtype=dtype).copy().reshape(tuple(info["shape"]))
+
+        head_bias = _read_small(".head_bias", np.float16)
+        head_offsets = _read_small(".head_offsets", np.int64)
+        if head_bias is None or head_offsets is None:
+            return None
+        head_vocab_sizes = _read_small(".head_vocab_sizes", np.int64)
+        layer_multipliers = _read_small(".layer_multipliers", np.int64)
+
+        shard_keys = [k for k in entries if k.endswith(".trellis") and ".shard_" in k]
+        if shard_keys:
+            shard_keys.sort(key=lambda k: int(k.rsplit(".shard_", 1)[1].split(".")[0]))
+            infos = [entries[k] for k in shard_keys]
+            num_rows = sum(int(i["shape"][0]) for i in infos)
+            row_words = int(infos[0]["shape"][1])
+            if not all(int(i["shape"][1]) == row_words for i in infos):
+                return None
+            if not all(a["data_offsets"][1] == b["data_offsets"][0] for a, b in zip(infos, infos[1:])):
+                return None
+            info0 = infos[0]
+        else:
+            tk = _resolve(".trellis")
+            if tk is None:
+                return None
+            info0 = entries[tk]
+            num_rows, row_words = int(info0["shape"][0]), int(info0["shape"][1])
+
+        expected_words = 1 + (meta_dim * k_bits) // 16
+        if row_words != expected_words:
+            raise ValueError(
+                f"{sf_path}: expected {expected_words} uint16 words/row for K={k_bits}, dim={meta_dim}, got {row_words}"
+            )
+
+        trellis_offset = data_base + int(info0["data_offsets"][0])
+        mm = np.memmap(
+            sf_path,
+            dtype=np.uint16,
+            mode="r",
+            offset=trellis_offset,
+            shape=(num_rows, row_words),
+        )
+        return cls(
+            mm,
+            k_bits=k_bits,
+            row_width=meta_dim,
+            head_bias=head_bias,
+            head_offsets=head_offsets,
+            head_vocab_sizes=head_vocab_sizes,
+            layer_multipliers=layer_multipliers,
+            cache_rows=cache_rows,
+        )
+
+    def _decode_row(self, rid: int) -> np.ndarray:
+        raw = np.array(self._mm[rid], copy=True)
+        scale = raw[:1].view(np.float16).astype(np.float32)[0]
+        stream = raw[1:].astype(np.uint32)
+        window = stream[self._w0] | (stream[self._w1] << np.uint32(16))
+        symbols = (window >> self._bit_shift) & self._sym_mask
+        states = np.zeros(self.row_width, dtype=np.uint32)
+        for ridx, sh in self._roll_steps:
+            states |= symbols[ridx] << sh
+        states &= np.uint32(0xFFFF)
+        head = int(np.searchsorted(self.head_offsets, rid, side="right")) - 1
+        if head < 0:
+            head = 0
+        elif head >= self._num_heads:
+            head = self._num_heads - 1
+        return (self._lut[states] * scale + self.head_bias_f32[head]).astype(np.float16)
+
+    def lookup_np(self, row_ids: np.ndarray, out_dtype: mx.Dtype = mx.float16) -> mx.array:
+        orig_shape = row_ids.shape
+        flat_ids = row_ids.reshape(-1)
+        n = flat_ids.shape[0]
+        out_f16 = np.empty((n, self.row_width), dtype=np.float16)
+
+        cache = self._cache
+        cache_limit = self.cache_rows
+        for i in range(n):
+            rid = int(flat_ids[i])
+            hit = cache.get(rid)
+            if hit is not None:
+                out_f16[i] = hit
+                if cache_limit > 0:
+                    cache.move_to_end(rid)
+                continue
+            row = self._decode_row(rid)
+            out_f16[i] = row
+            if cache_limit > 0:
+                cache[rid] = row
+                if len(cache) > cache_limit:
+                    cache.popitem(last=False)
+
+        arr = mx.array(out_f16.reshape(*orig_shape, self.row_width))
+        return arr.astype(out_dtype) if out_dtype != mx.float16 else arr
+
+
 # ---------------------------------------------------------------------------
 # Layer Caches with O(1) Speculative Verify / Rollback & MTP Snapshot
 # ---------------------------------------------------------------------------
@@ -1801,7 +2022,9 @@ class Qwen4NGramEmbedding(nn.Module):
         self.padded_vocab_size = math.ceil(total_vocab_size / divisor) * divisor
 
         # Attached during load_exl3_model() via attach_ple_mmap(); avoids 41 GB GPU RAM!
-        self._mmap_table: BF16MMapNGramEmbedding | GGUFIQ4NLMMapNGramEmbedding | None = None
+        self._mmap_table: (
+            BF16MMapNGramEmbedding | GGUFIQ4NLMMapNGramEmbedding | EXL3TrellisMMapNGramEmbedding | None
+        ) = None
 
     def sync_tables_from_weights(self) -> None:
         """Refresh CPU int64 hash tables from checkpoint-loaded `layer_multipliers`/offsets/sizes."""
@@ -1810,7 +2033,18 @@ class Qwen4NGramEmbedding(nn.Module):
         self._head_vocab_sizes = np.asarray(self.ngram_heads_vocab_sizes, dtype=np.int64)
         self._head_offsets = np.asarray(self.ngram_heads_offsets, dtype=np.int64)
 
-    def attach_mmap(self, table: BF16MMapNGramEmbedding | GGUFIQ4NLMMapNGramEmbedding) -> None:
+    def attach_mmap(
+        self,
+        table: BF16MMapNGramEmbedding | GGUFIQ4NLMMapNGramEmbedding | EXL3TrellisMMapNGramEmbedding,
+    ) -> None:
+        if isinstance(table, EXL3TrellisMMapNGramEmbedding):
+            # ExLlamaV3 quantized ngram tables store their own authoritative hash metadata
+            if table.layer_multipliers is not None:
+                self.layer_multipliers = mx.array(table.layer_multipliers, dtype=mx.int64)
+            if table.head_vocab_sizes is not None:
+                self.ngram_heads_vocab_sizes = mx.array(table.head_vocab_sizes, dtype=mx.int64)
+            if table.head_offsets is not None:
+                self.ngram_heads_offsets = mx.array(table.head_offsets, dtype=mx.int64)
         self.sync_tables_from_weights()
         self._mmap_table = table
 
@@ -2882,9 +3116,18 @@ class Qwen4MoeModel(nn.Module):
         return repacked
 
     def attach_ple_mmap(self, model_path: Path) -> int:
-        """Attach zero-copy BF16 or GGUF IQ4_NL `np.memmap` tables for all PLE layers."""
+        """Attach zero-copy EXL3 trellis, BF16, or GGUF IQ4_NL `np.memmap` tables for all PLE layers."""
         attached = 0
-        # Resolve optional external/bundled GGUF IQ4_NL PLE fallback (~11 GB vs 41 GB BF16)
+        # 1. Native ExLlamaV3 quantized ngram tables (`exl3_ngram_trellis`, ~9.8 GB at K=4)
+        exl3_ngram_candidates: list[Path] = []
+        env_ngram = os.environ.get("MLX_EXL3_PLE_NGRAM")
+        if env_ngram:
+            exl3_ngram_candidates.append(Path(env_ngram).expanduser())
+        for sf in sorted(model_path.glob("*.safetensors")):
+            if sf not in exl3_ngram_candidates:
+                exl3_ngram_candidates.append(sf)
+
+        # 2. Optional external/bundled GGUF IQ4_NL PLE fallback (~11 GB vs 41 GB BF16)
         gguf_candidates: list[Path] = []
         env_gguf = os.environ.get("MLX_EXL3_PLE_GGUF")
         if env_gguf:
@@ -2897,18 +3140,35 @@ class Qwen4MoeModel(nn.Module):
                 continue
             emb = layer.ple.ple_embedding
             table: Any = None
-            for base in (
-                f"model.language_model.layers.{layer.layer_idx}{_PLE_SHARD_MARKER}",
-                f"model.layers.{layer.layer_idx}{_PLE_SHARD_MARKER}",
-            ):
-                table = BF16MMapNGramEmbedding.from_safetensors(
-                    model_path,
-                    key_prefix=base,
-                    num_shards=emb.split_ngram_parts,
-                    row_width=emb.head_dim,
-                )
+            prefixes = (
+                f"model.language_model.layers.{layer.layer_idx}.ple.ple_embedding.ngram_embedding",
+                f"model.layers.{layer.layer_idx}.ple.ple_embedding.ngram_embedding",
+                None,
+            )
+            for sf in exl3_ngram_candidates:
+                for pfx in prefixes:
+                    table = EXL3TrellisMMapNGramEmbedding.from_safetensors(
+                        sf,
+                        key_prefix=pfx,
+                        row_width=emb.head_dim,
+                    )
+                    if table is not None:
+                        break
                 if table is not None:
                     break
+            if table is None:
+                for base in (
+                    f"model.language_model.layers.{layer.layer_idx}{_PLE_SHARD_MARKER}",
+                    f"model.layers.{layer.layer_idx}{_PLE_SHARD_MARKER}",
+                ):
+                    table = BF16MMapNGramEmbedding.from_safetensors(
+                        model_path,
+                        key_prefix=base,
+                        num_shards=emb.split_ngram_parts,
+                        row_width=emb.head_dim,
+                    )
+                    if table is not None:
+                        break
             if table is None:
                 for gp in gguf_candidates:
                     table = GGUFIQ4NLMMapNGramEmbedding.from_gguf(gp, row_width=emb.head_dim)
@@ -2921,11 +3181,11 @@ class Qwen4MoeModel(nn.Module):
         return attached
 
     def normalize_weight_key(self, key: str) -> str | None:
-        """Map checkpoint keys onto `Qwen4MoeModel` attribute paths; skip 41 GB PLE shards."""
+        """Map checkpoint keys onto `Qwen4MoeModel` attribute paths; skip mmap'd PLE tables."""
         if key.startswith("model.visual.") or key.startswith("visual."):
             return None
-        if _PLE_SHARD_MARKER in key:
-            # Handled via zero-copy BF16MMapNGramEmbedding in attach_ple_mmap()
+        if _PLE_SHARD_MARKER in key or ".ple.ple_embedding.ngram_embedding." in key:
+            # Handled via zero-copy mmap in attach_ple_mmap()
             return None
         if key.startswith("mtp."):
             return key if self.mtp is not None else None

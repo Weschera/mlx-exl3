@@ -113,8 +113,29 @@ def resolve_model_path(path_or_repo: str | Path, revision: str | None = None) ->
     return Path(local_dir)
 
 
+def _is_exl3_ngram_safetensors(sf_path: Path) -> bool:
+    """Return True if *sf_path* is an ExLlamaV3 `exl3_ngram_trellis` table file."""
+    try:
+        with open(sf_path, "rb") as f:
+            raw_len = f.read(8)
+            if len(raw_len) < 8:
+                return False
+            hlen = struct.unpack("<Q", raw_len)[0]
+            if hlen <= 0 or hlen > 64 * 1024 * 1024:
+                return False
+            header = json.loads(f.read(hlen))
+        meta = header.get("__metadata__")
+        return isinstance(meta, dict) and meta.get("format") == "exl3_ngram_trellis"
+    except Exception:
+        return False
+
+
 def _safetensors_files(model_path: Path) -> list[Path]:
-    files = sorted(Path(f) for f in glob.glob(str(model_path / "*.safetensors")))
+    files = [
+        p
+        for p in sorted(Path(f) for f in glob.glob(str(model_path / "*.safetensors")))
+        if not _is_exl3_ngram_safetensors(p)
+    ]
     if not files:
         raise FileNotFoundError(f"No .safetensors files found in {model_path}")
     return files
