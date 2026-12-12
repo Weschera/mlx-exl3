@@ -1068,6 +1068,7 @@ def stream_generate_speculative(
     draft_model: nn.Module | None = None,
     seed: int | None = None,
     prefix_cache: PrefixCacheState | None = None,
+    prefill_step_size: int = 1024,
 ) -> Iterator[SpeculativeResponse]:
     """Stream tokens using lossless speculative decoding with Multi-Row EXL3 Metal GEMV."""
     resolved_mode = resolve_speculative_mode(model, mode=mode, draft_model=draft_model)
@@ -1088,6 +1089,8 @@ def stream_generate_speculative(
     if not prompt_tokens:
         raise ValueError("Prompt must contain at least one token")
 
+    if type(prefill_step_size) is not int or prefill_step_size <= 0:
+        raise ValueError("prefill_step_size must be a positive integer")
     use_mtp = resolved_mode == "mtp"
     prompt_len = len(prompt_tokens)
     reused_prefix = 0
@@ -1146,7 +1149,6 @@ def stream_generate_speculative(
     # 1. Chunked Prefill (reuses exact prefix cache when available; keeps memory bounded on long context)
     t_pre_start = time.perf_counter()
     is_greedy = temp <= 0.0
-    prefill_step_size = 1024
 
     pos = reused_prefix
     if use_mtp and mtp_drafter is not None:

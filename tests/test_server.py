@@ -332,3 +332,28 @@ def test_real_glm53_chat_template_multiturn_tools_and_eos():
     assert "<tool_response>" in prompt
     assert prompt.endswith("<think>")
     assert starts_in_think is True
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_qwen_schema_boolean_on_api(stream):
+    def emit(_model, _tokenizer, prompt, max_tokens=256, sampler=None):
+        del prompt, max_tokens, sampler
+        yield _FakeResponse("<tool_call><function=lookup><parameter=history>Fa")
+        yield _FakeResponse("lse</parameter></function></tool_call>", generation_tokens=2, finish_reason="stop")
+
+    app = create_app(model=object(), tokenizer=_FakeTokenizer(), model_id="qwen4", generator_fn=emit)
+    props = {"history": {"type": "boolean"}}
+    fn = {"name": "lookup", "parameters": {"type": "object", "properties": props}}
+    req = {
+        "model": "qwen4", "messages": [{"role": "user", "content": "Look it up without history"}],
+        "tools": [{"type": "function", "function": fn}], "stream": stream,
+    }
+    status, body = anyio.run(_asgi_request, app, "POST", "/v1/chat/completions", req)
+    assert status == 200
+    if stream:
+        frames = [json.loads(s[6:]) for s in body.splitlines() if s.startswith(b"data: {")]
+        chunks = [choice["delta"] for f in frames for choice in f["choices"]]
+        calls = [c for chunk in chunks for c in chunk.get("tool_calls", [])]
+    else:
+        calls = json.loads(body)["choices"][0]["message"]["tool_calls"]
+    assert len(calls) == 1
+    assert json.loads(calls[0]["function"]["arguments"])["history"] is False

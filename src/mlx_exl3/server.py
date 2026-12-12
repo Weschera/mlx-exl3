@@ -181,7 +181,22 @@ def _format_chat_prompt(tokenizer: Any, req: ChatCompletionRequest) -> tuple[str
     return prompt, starts_in_think
 
 
-def _parse_tool_call_body(body: str) -> dict[str, str] | None:
+def _declares_boolean(tools: list[dict[str, Any]] | None, name: str, key: str) -> bool:
+    """Resolve only unambiguous top-level OpenAI boolean parameters."""
+    matches = []
+    for tool in tools or ():
+        fn = tool.get("function")
+        if tool.get("type") == "function" and isinstance(fn, dict) and fn.get("name") == name:
+            matches.append(fn)
+    if len(matches) != 1:
+        return False
+    schema = matches[0].get("parameters")
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    field = props.get(key) if isinstance(props, dict) else None
+    return isinstance(field, dict) and field.get("type") == "boolean"
+
+
+def _parse_tool_call_body(body: str, tools: list[dict[str, Any]] | None = None) -> dict[str, str] | None:
     """Parse a `<tool_call>...</tool_call>` payload (GLM-5 XML or Qwen/Hermes JSON)."""
     s = body.strip()
     if not s:
@@ -216,7 +231,11 @@ def _parse_tool_call_body(body: str) -> dict[str, str] | None:
                 try:
                     val: Any = json.loads(val_str)
                 except json.JSONDecodeError:
-                    val = raw_v.strip("\n")
+                    # Qwen XML can emit unquoted Python booleans. Never cast quoted values.
+                    if val_str in ("True", "False") and _declares_boolean(tools, name, key):
+                        val = val_str == "True"
+                    else:
+                        val = raw_v.strip("\n")
                 args_dict[key] = val
             return {"name": name, "arguments": json.dumps(args_dict, ensure_ascii=False)}
 
@@ -258,7 +277,8 @@ def _trailing_tag_prefix_len(text: str, tags: tuple[str, ...]) -> int:
 class _StreamContentParser:
     """Incremental parser separating `<think>...</think>`, visible text, and `<tool_call>...</tool_call>`."""
 
-    def __init__(self, *, starts_in_think: bool = False, parse_tools: bool = True):
+    def __init__(self, *, starts_in_think: bool = False, parse_tools: bool = True, tools: list[dict[str, Any]] | None = None):
+        self.tools = tools
         self.state = "think" if starts_in_think else "content"
         self.parse_tools = parse_tools
         self.buf = ""
@@ -292,7 +312,7 @@ class _StreamContentParser:
                 if idx != -1:
                     raw_body = self.buf[:idx]
                     self.buf = self.buf[idx + len(_TOOL_CLOSE) :]
-                    parsed = _parse_tool_call_body(raw_body)
+                    parsed = _parse_tool_call_body(raw_body, self.tools)
                     if parsed is not None:
                         events.append(("tool_call", parsed))
                     else:
@@ -334,7 +354,7 @@ class _StreamContentParser:
         if self.state == "think":
             events.append(("reasoning", self.buf))
         elif self.state == "tool_call":
-            parsed = _parse_tool_call_body(self.buf)
+            parsed = _parse_tool_call_body(self.buf, self.tools)
             if parsed is not None:
                 events.append(("tool_call", parsed))
             else:
@@ -368,9 +388,12 @@ def create_app(
     generator_fn: Any = None,
     speculative_mode: str = "none",
     num_draft_tokens: int = 3,
+    prefill_step_size: int = 1024,
     draft_model: Any = None,
 ) -> FastAPI:
     """Create a FastAPI OpenAI-compatible server wrapping an MLX EXL3 model."""
+    if type(prefill_step_size) is not int or prefill_step_size <= 0:
+        raise ValueError("prefill_step_size must be a positive integer")
     app = FastAPI(title="mlx-exl3 OpenAI Server", version="0.1.0")
     gpu_lock = asyncio.Lock()
     prefix_cache = PrefixCacheState()
@@ -406,6 +429,7 @@ def create_app(
                 draft_model=draft_model,
                 seed=seed,
                 prefix_cache=prefix_cache,
+                prefill_step_size=prefill_step_size,
             )
         sampler = _make_sampler_compat(temp=temperature, top_p=top_p, top_k=top_k)
         return gen_fn(
@@ -456,7 +480,7 @@ def create_app(
             async def event_stream() -> AsyncIterator[str]:
                 async with gpu_lock:
                     parser = _StreamContentParser(
-                        starts_in_think=starts_in_think, parse_tools=parse_tools
+                        starts_in_think=starts_in_think, parse_tools=parse_tools, tools=req.tools
                     )
                     accumulated = ""
                     finish_reason = "stop"
@@ -596,7 +620,7 @@ def create_app(
                 if stopped:
                     break
 
-        parser = _StreamContentParser(starts_in_think=starts_in_think, parse_tools=parse_tools)
+        parser = _StreamContentParser(starts_in_think=starts_in_think, parse_tools=parse_tools, tools=req.tools)
         events = parser.feed("".join(text_parts)) + parser.finalize()
         reasoning_out = "".join(v for k, v in events if k == "reasoning")
         content_out = "".join(v for k, v in events if k == "content")

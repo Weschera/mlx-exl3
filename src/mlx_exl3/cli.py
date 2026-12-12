@@ -43,6 +43,8 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print(f"Bitrate breakdown:  {info.bitrate_counts}")
     print(f"Codebook breakdown: {info.codebook_counts}")
     print(f"Weights footprint:  {info.total_gb:.2f} GB (EXL3: {info.exl3_bytes / 1024**3:.2f} GB)")
+    if info.dense_q6_path:
+        print("V2 bundle:          direct MLX Q6/g64 (base shard figures above exclude overlay and mmap)")
     print(f"Native MTP head:    {info.has_mtp}")
     print(f"Metal working set:  {rec_gb:.2f} GB")
     return 0
@@ -54,6 +56,8 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         revision=args.revision,
         memory_limit_gb=args.mem_limit_gb,
         mtp_path=args.mtp_path,
+        dense_q6=getattr(args, "dense_q6", None),
+        dense_groups=getattr(args, "dense_groups", "ABC"),
     )
     print(
         f"Loaded {info.model_type} ({info.num_exl3_layers} EXL3 layers, {info.total_gb:.2f} GB"
@@ -93,6 +97,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             top_p=args.top_p,
             mode=spec_mode,
             num_draft_tokens=draft_tokens,
+            prefill_step_size=getattr(args, "prefill_step_size", 1024),
             draft_model=draft_model,
         )
     else:
@@ -129,8 +134,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         revision=args.revision,
         memory_limit_gb=args.mem_limit_gb,
         mtp_path=args.mtp_path,
+        dense_q6=getattr(args, "dense_q6", None),
+        dense_groups=getattr(args, "dense_groups", "ABC"),
     )
-    model_id = args.model_id or info.model_path.name
+    model_id = args.model_id or ("qwen4-exl3-v2" if info.dense_q6_path else info.model_path.name)
     draft_model = _load_optional_draft_model(args)
     spec_req = args.speculative
     if draft_model is not None and spec_req == "none":
@@ -152,6 +159,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         model_id=model_id,
         speculative_mode=spec_mode,
         num_draft_tokens=draft_tokens,
+        prefill_step_size=getattr(args, "prefill_step_size", 1024),
         draft_model=draft_model,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
@@ -241,8 +249,11 @@ def main(argv: list[str] | None = None) -> int:
         default="none",
         help="Speculative decoding mode (auto uses native MTP if present, else zero-RAM ngram)",
     )
+    p_gen.add_argument("--prefill-step-size", type=int, default=1024, help="Speculative prefill chunk size in tokens")
     p_gen.add_argument("--draft-tokens", type=int, default=None, help="Max speculative draft tokens per step (default: 1 for mtp, 3 for ngram/draft)")
     p_gen.add_argument("--draft-model", default=None, help="Optional external draft model path or HF repo ID")
+    p_gen.add_argument("--dense-groups", default="ABC", choices=("A", "B", "C", "AB", "AC", "BC", "ABC"), help="Direct Q6 replacement groups: A QSA, B GDN, C shared experts")
+    p_gen.add_argument("--dense-q6", default=None, help="Optional Qwen4 direct Q6 backbone sidecar")
     p_gen.add_argument("--mtp-path", default=None, help="Optional sidecar .safetensors file/dir containing native MTP layer weights")
     p_gen.add_argument("--mem-limit-gb", type=float, default=None)
     p_gen.set_defaults(func=_cmd_generate)
@@ -260,8 +271,11 @@ def main(argv: list[str] | None = None) -> int:
         default="none",
         help="Speculative decoding mode (auto uses native MTP if present, else zero-RAM ngram)",
     )
+    p_srv.add_argument("--prefill-step-size", type=int, default=1024, help="Speculative prefill chunk size in tokens")
     p_srv.add_argument("--draft-tokens", type=int, default=None, help="Max speculative draft tokens per step (default: 1 for mtp, 3 for ngram/draft)")
     p_srv.add_argument("--draft-model", default=None, help="Optional external draft model path or HF repo ID")
+    p_srv.add_argument("--dense-groups", default="ABC", choices=("A", "B", "C", "AB", "AC", "BC", "ABC"), help="Direct Q6 replacement groups: A QSA, B GDN, C shared experts")
+    p_srv.add_argument("--dense-q6", default=None, help="Optional Qwen4 direct Q6 backbone sidecar")
     p_srv.add_argument("--mtp-path", default=None, help="Optional sidecar .safetensors file/dir containing native MTP layer weights")
     p_srv.add_argument("--mem-limit-gb", type=float, default=None)
     p_srv.set_defaults(func=_cmd_serve)
@@ -276,6 +290,11 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.set_defaults(func=_cmd_bench)
 
     args = parser.parse_args(argv)
+    step = getattr(args, "prefill_step_size", 1024)
+    if step < 1:
+        parser.error("--prefill-step-size must be positive")
+    if step != 1024 and args.speculative == "none" and not args.draft_model:
+        parser.error("--prefill-step-size requires speculative decoding")
     return int(args.func(args))
 
 

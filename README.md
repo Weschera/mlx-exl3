@@ -71,6 +71,21 @@ uv sync --extra dev
 
 ## Quick Start
 
+### Qwen4-35B-A3B EXL3 + MLX Q6 V2 on Apple Silicon
+
+The [V2 bundle](https://huggingface.co/raulwesche/Qwen4-35B-A3B-EXL3-2.65bpw-MLX-V2) loads directly. No recipe patch, additional V1 download or `--dense-q6` flag is needed. From this checkout:
+
+```bash
+MODEL=raulwesche/Qwen4-35B-A3B-EXL3-2.65bpw-MLX-V2
+uv run mlx-exl3 info "$MODEL"
+uv run mlx-exl3 serve "$MODEL" --host 127.0.0.1 --port 8091 \
+  --model-id qwen4-exl3-v2 --speculative mtp --draft-tokens 2 --prefill-step-size 4096
+```
+
+For a local copy, pass the directory containing `mlx-exl3-v2.json`, **not** `exl3/` (base weights only). The loader checks the Q6 file hash and checkpoint fingerprint before using all 160 direct projections. Look for `Direct MLX Q6/g64: 160 projections` on startup. A missing or corrupt overlay fails loading instead of silently running the base checkpoint.
+
+`--prefill-step-size` applies to speculative `generate` and `serve`. The default is still 1,024 tokens; 4,096 trades higher temporary memory for lower first-token latency on the tested M4 Max. See the [Mac recipe and measurements](https://github.com/Weschera/Qwen4-35B-A3B-EXL3-2.56bpw-Mac). Standard EXL3 directories keep their existing loading path. For a standalone Q6 overlay on a matching Qwen4 base, use `--dense-q6 PATH` instead of a V2 bundle.
+
 ### 1. Run a real EXL3 model from Hugging Face
 ```bash
 uv run mlx-exl3 generate turboderp/Llama-3.2-1B-Instruct-exl3 --revision 4.0bpw \

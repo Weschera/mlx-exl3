@@ -53,6 +53,7 @@ class CheckpointInfo:
     codebook_counts: dict[str, int] = field(default_factory=dict)
     mlx_lm_supported: bool = True
     has_mtp: bool = False
+    dense_q6_path: Path | None = None
 
     @property
     def total_bytes(self) -> int:
@@ -102,6 +103,8 @@ def resolve_model_path(path_or_repo: str | Path, revision: str | None = None) ->
         revision=revision,
         allow_patterns=[
             "*.json",
+            "exl3/*",
+            "mlx/dense-q6.safetensors",
             "*.safetensors",
             "*.model",
             "*.tiktoken",
@@ -157,7 +160,14 @@ def _resolve_model_classes(config: dict[str, Any]) -> tuple[type, type]:
 
 def inspect_checkpoint(path_or_repo: str | Path, revision: str | None = None) -> CheckpointInfo:
     """Inspect an EXL3 checkpoint without loading full tensor data into GPU memory."""
-    model_path = resolve_model_path(path_or_repo, revision=revision)
+    root = resolve_model_path(path_or_repo, revision=revision)
+    model_path = root
+    dense_q6_path = None
+    if (root / "mlx-exl3-v2.json").is_file():
+        from .dense_q6 import bundled_q6
+
+        dense_q6_path = bundled_q6(root)
+        model_path = root / "exl3"
     config_path = model_path / "config.json"
     if not config_path.exists():
         raise FileNotFoundError(f"Missing config.json in {model_path}")
@@ -216,7 +226,8 @@ def inspect_checkpoint(path_or_repo: str | Path, revision: str | None = None) ->
         codebook_counter[cb.name] += 1
 
     return CheckpointInfo(
-        model_path=model_path,
+        model_path=root,
+        dense_q6_path=dense_q6_path,
         model_type=model_type,
         num_exl3_layers=sum(1 for m in exl3_groups.values() if "trellis" in m),
         num_non_exl3_tensors=non_exl3_count,
@@ -782,11 +793,22 @@ def load_exl3_model(
     prefill_chunk_n: int = 4096,
     use_nocache: bool | None = None,
     mtp_path: str | Path | None = None,
+    dense_q6: str | Path | None = None,
+    dense_groups: str = "ABC",
 ) -> tuple[nn.Module, Any, CheckpointInfo]:
     """Load an EXL3 checkpoint into an MLX model ready for generation or serving."""
     configure_metal_memory(memory_limit_gb=memory_limit_gb)
-    model_path = resolve_model_path(path_or_repo, revision=revision)
-    info = inspect_checkpoint(model_path)
+    info = inspect_checkpoint(path_or_repo, revision=revision)
+    model_path = info.model_path
+    if info.dense_q6_path is not None:
+        if dense_q6 is not None or dense_groups != "ABC":
+            raise ValueError("The V2 bundle already supplies the full dense Q6 backbone")
+        dense_q6 = info.dense_q6_path
+        model_path = model_path / "exl3"
+    if dense_q6 is None and dense_groups != "ABC":
+        raise ValueError("--dense-groups requires --dense-q6")
+    if dense_q6 is not None and info.model_type != "qwen4_moe":
+        raise ValueError("--dense-q6 is for Qwen4 MoE only")
 
     config = json.loads((model_path / "config.json").read_text())
     # Strip exl3 quantization_config before passing to ModelArgs
@@ -850,6 +872,11 @@ def load_exl3_model(
         model.load_weights(list(regular_weights.items()), strict=False)
         regular_weights.clear()
     del regular_weights
+    if dense_q6 is not None:
+        from .dense_q6 import install
+
+        install(model, model_path, dense_q6, groups=dense_groups)
+        print(f"[mlx-exl3] Direct MLX Q6/g64: {model.dense_q6_count} projections", file=sys.stderr)
     if hasattr(model, "attach_ple_mmap"):
         model.attach_ple_mmap(model_path)
     gc.collect()
